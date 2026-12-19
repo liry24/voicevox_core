@@ -63,9 +63,9 @@ int main(int argc, char **argv) {
 
     VoicevoxVoiceModelFile *vvm = NULL;
     check(voicevox_voice_model_file_open(vvm_path, &vvm), "voice_model_file_open");
-    VoicevoxVoiceModelId model_id;
+    uint8_t model_id[16];
     voicevox_voice_model_file_id(vvm, &model_id);
-    check(voicevox_synthesizer_load_voice_model(synth, vvm), "load_voice_model");
+    check(voicevox_synthesizer_load_voice_model(synth, vvm, voicevox_make_default_load_voice_model_options()), "load_voice_model");
     voicevox_voice_model_file_delete(vvm);
 
     print_rss("after_load_vvm");
@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
     }
     fwrite(wav_ptr, 1, wav_len, wf);
     fclose(wf);
-    voicevox_wav_free(wav_ptr);
+    voicevox_bytes_free(wav_ptr);
 
     print_rss("after_synth_short");
 
@@ -101,11 +101,11 @@ int main(int argc, char **argv) {
     check(voicevox_synthesizer_tts(synth, long_text, 3, tts_opts, &wav_len, &wav_ptr),
           "tts_long");
     printf("SYNTH_LONG wav_bytes=%zu\n", (size_t)wav_len);
-    voicevox_wav_free(wav_ptr);
+    voicevox_bytes_free(wav_ptr);
 
     print_rss("after_synth_long");
 
-    check(voicevox_synthesizer_unload_voice_model(synth, model_id), "unload_voice_model");
+    check(voicevox_synthesizer_unload_voice_model(synth, &model_id), "unload_voice_model");
     sleep(2);
     print_rss("after_unload");
 

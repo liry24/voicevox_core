@@ -106,6 +106,7 @@ jobs:
             echo "=== MODE: ${label} ==="
             LD_LIBRARY_PATH="${STAGE}/lib" \
             LD_PRELOAD="${JEMALLOC}" \
+            env \
             MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
             "$@" \
             /tmp/vvtest/smoke_rss "${ORT_SO}" "${DICT_DIR}" "${VVM}" "/tmp/vvtest/${label}.wav"

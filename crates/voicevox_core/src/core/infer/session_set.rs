@@ -18,17 +18,18 @@ pub(crate) struct InferenceSessionSet<R: InferenceRuntime, D: InferenceDomain>(
 impl<R: InferenceRuntime, D: InferenceDomain> InferenceSessionSet<R, D> {
     pub(in super::super) fn new(
         rt: &R,
-        model_bytes: &EnumMap<D::Operation, ModelBytes>,
+        model_bytes: EnumMap<D::Operation, ModelBytes>,
         options: &EnumMap<D::Operation, InferenceSessionOptions>,
     ) -> anyhow::Result<Self> {
         let mut sessions = model_bytes
-            .iter()
+            .into_iter()
             .map(|(op, model_bytes)| {
                 let (expected_input_param_infos, expected_output_param_infos) =
                     <D::Operation as InferenceOperation>::PARAM_INFOS[op];
 
                 let (sess, actual_input_param_infos, actual_output_param_infos) =
-                    rt.new_session(model_bytes, options[op])?;
+                    rt.new_session(&model_bytes, options[op])?;
+                drop(model_bytes);
 
                 check_param_infos(expected_input_param_infos, &actual_input_param_infos)?;
                 check_param_infos(expected_output_param_infos, &actual_output_param_infos)?;

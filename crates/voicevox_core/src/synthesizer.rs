@@ -405,7 +405,7 @@ trait AsInner {
         let status = self.status().clone();
         let header = model.header().clone();
         Self::Async::unblock(move || {
-            status.insert_model(&header, &model_bytes, options.on_existing)
+            status.insert_model(&header, model_bytes, options.on_existing)
         })
         .await
     }

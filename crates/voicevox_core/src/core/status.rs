@@ -133,7 +133,7 @@ impl<R: InferenceRuntime> Status<R> {
     pub(crate) fn insert_model(
         &self,
         model_header: &VoiceModelHeader,
-        model_contents: &InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain>,
+        model_contents: InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain>,
         on_existing: OnExistingVoiceModelId,
     ) -> crate::Result<()> {
         self.loaded_models
@@ -486,7 +486,7 @@ impl<R: InferenceRuntime> InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomai
 
 impl InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain> {
     fn create_session_sets<R: InferenceRuntime>(
-        &self,
+        self,
         rt: &R,
         session_options: &InferenceDomainMap<SessionOptionsByDomain>,
     ) -> anyhow::Result<InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>> {
@@ -500,10 +500,9 @@ impl InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain> {
             ]
             let field = self
                 .field
-                .as_ref()
                 .map(|(inner_voice_ids, model_bytes)| {
                     let session_set = InferenceSessionSet::new(rt, model_bytes, &session_options.field)?;
-                    Ok::<_, anyhow::Error>((inner_voice_ids.clone(), session_set))
+                    Ok::<_, anyhow::Error>((inner_voice_ids, session_set))
                 })
                 .transpose()?;
         }
@@ -525,7 +524,7 @@ type SessionSetsWithInnerVoiceIdsByDomain<R> =
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, LazyLock};
+    use std::sync::Arc;
 
     use enum_map::{Enum, EnumMap, enum_map};
     use ndarray::{Array, Dimension};
@@ -624,7 +623,7 @@ mod tests {
     ) {
         let h = header(uuid!("00000000-0000-4000-a000-000000000001"), [0]);
         status
-            .insert_model(&h, &DUMMY_CONTENTS, OnExistingVoiceModelId::Error)
+            .insert_model(&h, dummy_contents(), OnExistingVoiceModelId::Error)
             .unwrap();
 
         let err = status.inferer::<(), TalkDomain>(1.into()).unwrap_err();
@@ -665,8 +664,8 @@ mod tests {
         let h2 = &header(uuid!("00000000-0000-4000-a000-000000000002"), [2, 3]);
 
         for o in OnExistingVoiceModelId::iter() {
-            status.insert_model(h1, &DUMMY_CONTENTS, o).unwrap();
-            status.insert_model(h2, &DUMMY_CONTENTS, o).unwrap();
+            status.insert_model(h1, dummy_contents(), o).unwrap();
+            status.insert_model(h2, dummy_contents(), o).unwrap();
             assert!(status.is_loaded_model(h1.manifest.id));
             assert!(status.is_loaded_model(h2.manifest.id));
 
@@ -686,10 +685,10 @@ mod tests {
         let h1 = &header(uuid!("00000000-0000-4000-a000-000000000001"), [0, 1]);
         let h2 = &header(uuid!("00000000-0000-4000-a000-000000000002"), [1, 2]);
 
-        status.insert_model(h1, &DUMMY_CONTENTS, Error).unwrap();
+        status.insert_model(h1, dummy_contents(), Error).unwrap();
 
         for o in OnExistingVoiceModelId::iter() {
-            let err = status.insert_model(h2, &DUMMY_CONTENTS, o).unwrap_err();
+            let err = status.insert_model(h2, dummy_contents(), o).unwrap_err();
             assert_eq!(crate::ErrorKind::StyleAlreadyLoaded, err.kind());
         }
     }
@@ -701,12 +700,12 @@ mod tests {
         let h1 = &header(uuid!("00000000-0000-4000-a000-000000000001"), [0, 1]);
         let h2 = &header(uuid!("00000000-0000-4000-a000-000000000001"), [1, 2]);
 
-        status.insert_model(h1, &DUMMY_CONTENTS, Error).unwrap();
+        status.insert_model(h1, dummy_contents(), Error).unwrap();
 
-        let err = status.insert_model(h1, &DUMMY_CONTENTS, Error).unwrap_err();
+        let err = status.insert_model(h1, dummy_contents(), Error).unwrap_err();
         assert_eq!(crate::ErrorKind::ModelAlreadyLoaded, err.kind());
-        status.insert_model(h2, &DUMMY_CONTENTS, Reload).unwrap();
-        status.insert_model(h1, &DUMMY_CONTENTS, Skip).unwrap();
+        status.insert_model(h2, dummy_contents(), Reload).unwrap();
+        status.insert_model(h1, dummy_contents(), Skip).unwrap();
     }
 
     #[rstest]
@@ -715,8 +714,8 @@ mod tests {
 
         let h = &header(uuid!("00000000-0000-4000-a000-000000000001"), [0]);
 
-        status.insert_model(h, &DUMMY_CONTENTS, Error).unwrap();
-        let err = status.insert_model(h, &DUMMY_CONTENTS, Error).unwrap_err();
+        status.insert_model(h, dummy_contents(), Error).unwrap();
+        let err = status.insert_model(h, dummy_contents(), Error).unwrap_err();
         assert_eq!(crate::ErrorKind::ModelAlreadyLoaded, err.kind());
     }
 
@@ -726,8 +725,8 @@ mod tests {
 
         let h = &header(uuid!("00000000-0000-4000-a000-000000000001"), [0]);
 
-        status.insert_model(h, &DUMMY_CONTENTS, Reload).unwrap();
-        status.insert_model(h, &DUMMY_CONTENTS, Reload).unwrap();
+        status.insert_model(h, dummy_contents(), Reload).unwrap();
+        status.insert_model(h, dummy_contents(), Reload).unwrap();
     }
 
     #[rstest]
@@ -736,8 +735,8 @@ mod tests {
 
         let h = &header(uuid!("00000000-0000-4000-a000-000000000001"), [0]);
 
-        status.insert_model(h, &DUMMY_CONTENTS, Skip).unwrap();
-        status.insert_model(h, &DUMMY_CONTENTS, Skip).unwrap();
+        status.insert_model(h, dummy_contents(), Skip).unwrap();
+        status.insert_model(h, dummy_contents(), Skip).unwrap();
     }
 
     #[fixture]
@@ -792,8 +791,8 @@ mod tests {
         }
     }
 
-    static DUMMY_CONTENTS: LazyLock<InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain>> =
-        LazyLock::new(|| InferenceDomainMap {
+    fn dummy_contents() -> InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain> {
+        InferenceDomainMap {
             talk: Some((
                 Default::default(),
                 EnumMap::from_fn(|op: TalkOperation| ModelBytes::Onnx(vec![op.into_usize() as u8])),
@@ -801,7 +800,8 @@ mod tests {
             streaming_talk: None,
             singing_teacher: None,
             frame_decode: None,
-        });
+        }
+    }
 
     struct InferenceRuntimeMock;
 

@@ -126,6 +126,9 @@ impl *const VoicevoxSynthesizer {
 
     pub(crate) fn unload_voice_model(self, model_id: VoiceModelId) -> voicevox_core::Result<()> {
         self.body().unload_voice_model(model_id)?;
+        if self.body().metas().is_empty() {
+            self.body().text_analyzer().purge_resources_on_empty();
+        }
         Ok(())
     }
 

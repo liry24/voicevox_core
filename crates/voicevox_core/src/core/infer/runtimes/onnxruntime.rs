@@ -23,7 +23,8 @@ use anyhow::{Context as _, anyhow, bail, ensure};
 use duplicate::duplicate_item;
 use ndarray::{Array, Dimension};
 use ort::{
-    environment::Environment,
+    AsPointer as _,
+    environment::{Environment, GlobalThreadPoolOptions},
     ep::{
         CPUExecutionProvider, CUDAExecutionProvider, DirectMLExecutionProvider,
         ExecutionProvider as _, cuda::ConvAlgorithmSearch,
@@ -38,6 +39,7 @@ use crate::error::ErrorRepr;
 use super::super::{
     super::{
         devices::{DeviceSpec, GpuSpec, SupportedDevices},
+        memory_config::{MemoryConfig, OrtArenaMode},
         voice_model::ModelBytes,
     },
     InferenceRuntime, InferenceSessionOptions, InputScalarKind, OutputScalarKind, OutputTensor,
@@ -187,16 +189,112 @@ fn setup(
         warn!("`ort::set_api` already executed");
     }
 
-    let configured = ort::init().with_name(env!("CARGO_PKG_NAME")).commit();
+    let mem_cfg = MemoryConfig::from_env();
+    let mut env_builder = ort::init().with_name(env!("CARGO_PKG_NAME"));
+    if mem_cfg.global_threads > 0 {
+        let tp = GlobalThreadPoolOptions::default()
+            .with_intra_threads(usize::from(mem_cfg.global_threads))?
+            .with_inter_threads(1)?
+            .with_spin_control(false)?;
+        env_builder = env_builder.with_global_thread_pool(tp);
+    }
+    let configured = env_builder.commit();
     if !configured {
         warn!("`ort::environment::EnvironmentBuilder` was already configured");
     }
 
     let env = Environment::current()?;
 
+    if mem_cfg.ort_arena == OrtArenaMode::Shared {
+        if let Err(err) = register_shared_cpu_arena(&env) {
+            warn!("failed to register shared CPU arena allocator: {err:#}");
+        }
+    }
+
     // `Environment`の数がゼロだとC API側で謎のdouble freeが起きてSEGVするため、プロセスの終了までゼロにならないようワークアラウンド。
     // TODO: このワークアラウンドによる microsoft/onnxruntime#24579 の可能性が否定しきれないため要調査。
     mem::forget(env);
+
+    Ok(())
+}
+
+fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
+    use std::ptr;
+
+    let api = ort::api();
+    let check_status = |status: ort::sys::OrtStatusPtr| -> anyhow::Result<()> {
+        if status.0.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `status` is a valid non-null `OrtStatus*` returned by ORT C API.
+        let msg = unsafe {
+            let ptr = (api.GetErrorMessage)(status.0);
+            let msg = if ptr.is_null() {
+                "unknown ORT error".to_owned()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            };
+            (api.ReleaseStatus)(status.0);
+            msg
+        };
+        bail!("{msg}")
+    };
+
+    let mut mem_info = ptr::null_mut();
+    // SAFETY: valid out pointer passed to `CreateCpuMemoryInfo`.
+    check_status(unsafe {
+        (api.CreateCpuMemoryInfo)(
+            ort::sys::OrtAllocatorType::OrtArenaAllocator,
+            ort::sys::OrtMemType::OrtMemTypeDefault,
+            &mut mem_info,
+        )
+    })?;
+
+    struct MemInfoGuard(*mut ort::sys::OrtMemoryInfo);
+    impl Drop for MemInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned `OrtMemoryInfo*`.
+                unsafe { (ort::api().ReleaseMemoryInfo)(self.0) };
+            }
+        }
+    }
+    let _mem_info_guard = MemInfoGuard(mem_info);
+
+    let keys = [
+        c"initial_chunk_size_bytes".as_ptr(),
+        c"arena_extend_strategy".as_ptr(),
+    ];
+    let values = [8 * 1024 * 1024usize, 1usize]; // 8 MiB initial chunk, kSameAsRequested
+    let mut arena_cfg = ptr::null_mut();
+    // SAFETY: `keys` and `values` have matching length `2`.
+    check_status(unsafe {
+        (api.CreateArenaCfgV2)(keys.as_ptr(), values.as_ptr(), keys.len(), &mut arena_cfg)
+    })?;
+
+    struct ArenaCfgGuard(*mut ort::sys::OrtArenaCfg);
+    impl Drop for ArenaCfgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned `OrtArenaCfg*`.
+                unsafe { (ort::api().ReleaseArenaCfg)(self.0) };
+            }
+        }
+    }
+    let _arena_cfg_guard = ArenaCfgGuard(arena_cfg);
+
+    // SAFETY: `env`, `mem_info`, and `arena_cfg` are valid pointers.
+    check_status(unsafe {
+        (api.CreateAndRegisterAllocatorV2)(
+            env.ptr().cast_mut(),
+            c"CPUExecutionProvider".as_ptr(),
+            mem_info,
+            arena_cfg,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    })?;
 
     Ok(())
 }
@@ -287,14 +385,49 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         static IS_VOICEVOX_ONNXRUNTIME: LazyLock<bool> =
             LazyLock::new(|| ort::info().starts_with("VOICEVOX ORT Build Info: "));
 
+        let mem_cfg = MemoryConfig::from_env();
         let mut builder = ort::session::Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level1)
-            .map_err(ort::Error::<()>::from)?
-            .with_intra_threads(options.cpu_num_threads.into())
             .map_err(ort::Error::<()>::from)?;
 
+        if mem_cfg.global_threads == 0 {
+            builder = builder
+                .with_intra_threads(options.cpu_num_threads.into())
+                .map_err(ort::Error::<()>::from)?;
+        }
+
         match options.device {
-            DeviceSpec::Cpu => {}
+            DeviceSpec::Cpu => {
+                if mem_cfg.ort_arena != OrtArenaMode::Default || mem_cfg.global_threads > 0 {
+                    builder = builder
+                        .with_parallel_execution(false)
+                        .map_err(ort::Error::<()>::from)?
+                        .with_intra_op_spinning(false)
+                        .map_err(ort::Error::<()>::from)?
+                        .with_inter_op_spinning(false)
+                        .map_err(ort::Error::<()>::from)?;
+                }
+                match mem_cfg.ort_arena {
+                    OrtArenaMode::Disabled => {
+                        builder = builder
+                            .with_memory_pattern(false)
+                            .map_err(ort::Error::<()>::from)?
+                            .with_device_allocated_initializers()
+                            .map_err(ort::Error::<()>::from)?;
+                        CPUExecutionProvider::default()
+                            .with_arena_allocator(false)
+                            .register(&mut builder)?;
+                    }
+                    OrtArenaMode::Shared => {
+                        builder = builder
+                            .with_memory_pattern(false)
+                            .map_err(ort::Error::<()>::from)?
+                            .with_env_allocators()
+                            .map_err(ort::Error::<()>::from)?;
+                    }
+                    OrtArenaMode::Default => {}
+                }
+            }
             DeviceSpec::Gpu(GpuSpec::Cuda) => {
                 CUDAExecutionProvider::default()
                     .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
@@ -455,7 +588,12 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
     fn run_blocking(
         OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
     ) -> anyhow::Result<Vec<OutputTensor>> {
-        extract_outputs(&sess.lock_blocking().run(inputs)?)
+        let mut sess = sess.lock_blocking();
+        if let Some(run_options) = build_shrink_run_options()? {
+            extract_outputs(&sess.run_with_options(inputs, &run_options)?)
+        } else {
+            extract_outputs(&sess.run(inputs)?)
+        }
     }
 
     async fn run_async(
@@ -463,16 +601,30 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         cancellable: bool,
     ) -> anyhow::Result<Vec<OutputTensor>> {
         if cancellable {
-            extract_outputs(
-                &sess
-                    .lock()
-                    .await
-                    .run_async(inputs, &RunOptions::new()?)?
-                    .await?,
-            )
+            let run_options = build_shrink_run_options()?.unwrap_or(RunOptions::new()?);
+            extract_outputs(&sess.lock().await.run_async(inputs, &run_options)?.await?)
         } else {
-            ::blocking::unblock(move || extract_outputs(&sess.lock_blocking().run(inputs)?)).await
+            ::blocking::unblock(move || {
+                let mut sess = sess.lock_blocking();
+                if let Some(run_options) = build_shrink_run_options()? {
+                    extract_outputs(&sess.run_with_options(inputs, &run_options)?)
+                } else {
+                    extract_outputs(&sess.run(inputs)?)
+                }
+            })
+            .await
         }
+    }
+}
+
+fn build_shrink_run_options() -> anyhow::Result<Option<RunOptions>> {
+    let mem_cfg = MemoryConfig::from_env();
+    if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
+        let mut run_options = RunOptions::new()?;
+        run_options.add_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")?;
+        Ok(Some(run_options))
+    } else {
+        Ok(None)
     }
 }
 

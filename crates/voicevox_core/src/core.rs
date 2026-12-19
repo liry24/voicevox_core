@@ -3,6 +3,7 @@
 pub(crate) mod adjust;
 pub(crate) mod devices;
 pub(crate) mod infer;
+pub(crate) mod memory_config;
 pub(crate) mod metas;
 pub(crate) mod status;
 pub(crate) mod voice_model;

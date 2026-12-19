@@ -255,15 +255,23 @@ impl<A: Async> Inner<A> {
         }
 
         let InferenceDomainMap {
-            talk,
+            mut talk,
             streaming_talk,
-            singing_teacher,
-            frame_decode,
+            mut singing_teacher,
+            mut frame_decode,
         } = self.with_inference_model_entries(|inference_model_entries| {
             inference_model_entries
                 .each_ref()
                 .map(inference_domain_map!(|e| e.as_ref().map(Into::into)))
         });
+
+        if super::memory_config::MemoryConfig::from_env().talk_only {
+            singing_teacher = None;
+            frame_decode = None;
+            if streaming_talk.is_some() {
+                talk = None;
+            }
+        }
 
         let talk = OptionFuture::from(talk.map(async |(entries, style_id_to_inner_voice_id)| {
             let [predict_duration, predict_intonation, decode] = entries.into_array();

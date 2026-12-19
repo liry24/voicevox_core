@@ -1,0 +1,177 @@
+name: Build and Release Linux x64
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/*"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libjemalloc2
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/rust-toolchain-from-file
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (memory_config & status)
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+        run: |
+          cargo test -p voicevox_core --lib --features load-onnxruntime memory_config::
+          cargo test -p voicevox_core --lib --features load-onnxruntime core::status::tests::
+
+      - name: Build libvoicevox_core.so (c-api profile)
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+        run: |
+          cargo build -p voicevox_core_c_api --features load-onnxruntime --profile c-api
+
+      - name: Package release archive
+        id: pkg
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="dev-${GITHUB_SHA::8}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          STAGE="dist/voicevox_core-linux-x64-${TAG}"
+          mkdir -p "${STAGE}/include" "${STAGE}/lib"
+          sed 's:^//\(#define VOICEVOX_LOAD_ONNXRUNTIME\)$:\1:' \
+            crates/voicevox_core_c_api/include/voicevox_core.h \
+            > "${STAGE}/include/voicevox_core.h"
+          cp -v target/c-api/libvoicevox_core.so "${STAGE}/lib/"
+          cp -v LICENSE "${STAGE}/"
+          echo "${TAG}" > "${STAGE}/VERSION"
+
+          ARCHIVE="voicevox_core-linux-x64-${TAG}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist "voicevox_core-linux-x64-${TAG}"
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          cat "dist/${ARCHIVE}.sha256"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+          echo "stage=${STAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Download ORT, Open JTalk dict, and 0.vvm for smoke/RSS benchmark
+        run: |
+          mkdir -p /tmp/vvtest
+          curl -fsSL -o /tmp/vvtest/ort.tgz \
+            "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
+          echo "0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb  /tmp/vvtest/ort.tgz" | sha256sum -c -
+          tar -xzf /tmp/vvtest/ort.tgz -C /tmp/vvtest
+
+          curl -fsSL -o /tmp/vvtest/dict.tar.gz \
+            "https://github.com/r9y9/open_jtalk/releases/download/v1.11.1/open_jtalk_dic_utf_8-1.11.tar.gz"
+          echo "fe6ba0e43542cef98339abdffd903e062008ea170b04e7e2a35da805902f382a  /tmp/vvtest/dict.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/vvtest/dict.tar.gz -C /tmp/vvtest
+
+          curl -fsSL -o /tmp/vvtest/0.vvm \
+            "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1/0.vvm"
+
+      - name: Compile and run C smoke & RSS benchmark
+        run: |
+          STAGE="${{ steps.pkg.outputs.stage }}"
+          ORT_SO=$(find /tmp/vvtest -name "libvoicevox_onnxruntime.so*" -type f | head -n 1)
+          DICT_DIR="/tmp/vvtest/open_jtalk_dic_utf_8-1.11"
+          VVM="/tmp/vvtest/0.vvm"
+          JEMALLOC="/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"
+
+          gcc -O2 -I"${STAGE}/include" scripts/smoke_rss.c \
+            -L"${STAGE}/lib" -lvoicevox_core \
+            -Wl,-rpath,"\$ORIGIN/${STAGE}/lib" \
+            -o /tmp/vvtest/smoke_rss
+
+          run_case() {
+            local label="$1"
+            shift
+            echo "=== MODE: ${label} ==="
+            LD_LIBRARY_PATH="${STAGE}/lib" \
+            LD_PRELOAD="${JEMALLOC}" \
+            env \
+            MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
+            "$@" \
+            /tmp/vvtest/smoke_rss "${ORT_SO}" "${DICT_DIR}" "${VVM}" "/tmp/vvtest/${label}.wav"
+          }
+
+          run_case "upstream_default" \
+            VV_CORE_ORT_ARENA=default \
+            VV_CORE_ARENA_SHRINK=false \
+            VV_CORE_GLOBAL_THREADS=0 \
+            VV_CORE_TALK_ONLY=false \
+            VV_CORE_LAZY_JTALK=false \
+            VV_CORE_PURGE_JTALK_ON_EMPTY=false
+
+          run_case "fork_disabled" \
+            VV_CORE_ORT_ARENA=disabled \
+            VV_CORE_ARENA_SHRINK=true \
+            VV_CORE_GLOBAL_THREADS=2 \
+            VV_CORE_TALK_ONLY=true \
+            VV_CORE_LAZY_JTALK=true \
+            VV_CORE_PURGE_JTALK_ON_EMPTY=true
+
+          run_case "fork_shared" \
+            VV_CORE_ORT_ARENA=shared \
+            VV_CORE_ARENA_SHRINK=true \
+            VV_CORE_GLOBAL_THREADS=2 \
+            VV_CORE_TALK_ONLY=true \
+            VV_CORE_LAZY_JTALK=true \
+            VV_CORE_PURGE_JTALK_ON_EMPTY=true
+
+          python3 - << 'PY'
+          import struct, wave
+
+          def read_pcm(path):
+              with wave.open(path, "rb") as w:
+                  params = w.getparams()
+                  raw = w.readframes(w.getnframes())
+                  samples = struct.unpack(f"<{len(raw)//2}h", raw)
+                  return params, samples
+
+          base_p, base_s = read_pcm("/tmp/vvtest/upstream_default.wav")
+          for name in ("fork_disabled", "fork_shared"):
+              p, s = read_pcm(f"/tmp/vvtest/{name}.wav")
+              assert p[:3] == base_p[:3], f"{name} wav format mismatch: {p} vs {base_p}"
+              assert len(s) == len(base_s), f"{name} length mismatch: {len(s)} vs {len(base_s)}"
+              max_diff = max(abs(a - b) for a, b in zip(base_s, s))
+              print(f"PCM_PARITY mode={name} samples={len(s)} max_abs_diff={max_diff}")
+              assert max_diff <= 16, f"{name} PCM diff too large: {max_diff}"
+          PY
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicevox_core-linux-x64-${{ steps.pkg.outputs.tag }}
+          path: |
+            dist/${{ steps.pkg.outputs.archive }}
+            dist/${{ steps.pkg.outputs.archive }}.sha256
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          ARCHIVE="dist/${{ steps.pkg.outputs.archive }}"
+          SHA_FILE="dist/${{ steps.pkg.outputs.archive }}.sha256"
+          gh release create "${TAG}" "${ARCHIVE}" "${SHA_FILE}" \
+            --title "${TAG}" \
+            --notes "Low-memory fork build of VOICEVOX/voicevox_core for Linux x64 (C ABI compatible with 0.17.1)."

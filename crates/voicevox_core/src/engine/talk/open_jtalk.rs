@@ -32,7 +32,8 @@ pub(super) trait FullcontextExtractor {
 }
 
 struct Inner {
-    resources: std::sync::Mutex<Resources>,
+    resources: std::sync::Mutex<Option<Resources>>,
+    user_dict_words: std::sync::Mutex<Option<String>>,
     dict_dir: Utf8PathBuf,
 }
 
@@ -40,83 +41,133 @@ impl Inner {
     fn new(open_jtalk_dict_dir: impl AsRef<Utf8Path>) -> crate::Result<Self> {
         let dict_dir = open_jtalk_dict_dir.as_ref().to_owned();
 
+        if !dict_dir.join("sys.dic").is_file() {
+            return Err(ErrorRepr::NotLoadedOpenjtalkDict.into());
+        }
+
+        let resources = if crate::core::memory_config::MemoryConfig::from_env().lazy_jtalk {
+            None
+        } else {
+            Some(Self::load_resources(&dict_dir, None)?)
+        };
+
+        Ok(Self {
+            resources: Mutex::new(resources),
+            user_dict_words: Mutex::new(None),
+            dict_dir,
+        })
+    }
+
+    fn load_resources(dict_dir: &Utf8Path, user_dict_words: Option<&str>) -> crate::Result<Resources> {
         let mut resources = Resources {
             mecab: ManagedResource::initialize(),
             njd: ManagedResource::initialize(),
             jpcommon: ManagedResource::initialize(),
         };
 
-        // FIXME: 「システム辞書を読もうとしたけど読めなかった」というエラーをちゃんと用意する
-        resources
-            .mecab
-            .load(&*dict_dir)
-            .inspect_err(|e| tracing::error!("{e:?}"))
-            .map_err(|_| ErrorRepr::NotLoadedOpenjtalkDict)?;
+        if let Some(words) = user_dict_words.filter(|w| !w.is_empty()) {
+            Self::compile_and_load_userdic(dict_dir, &mut resources.mecab, words)?;
+        } else {
+            // FIXME: 「システム辞書を読もうとしたけど読めなかった」というエラーをちゃんと用意する
+            resources
+                .mecab
+                .load(dict_dir)
+                .inspect_err(|e| tracing::error!("{e:?}"))
+                .map_err(|_| ErrorRepr::NotLoadedOpenjtalkDict)?;
+        }
 
-        Ok(Self {
-            resources: Mutex::new(resources),
-            dict_dir,
-        })
+        Ok(resources)
+    }
+
+    fn compile_and_load_userdic(
+        dict_dir: &Utf8Path,
+        mecab: &mut ManagedResource<Mecab>,
+        words: &str,
+    ) -> crate::Result<()> {
+        // ユーザー辞書用のcsvを作成
+        let mut temp_csv = NamedTempFile::new().map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
+        temp_csv
+            .write_all(words.as_ref())
+            .map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
+        let temp_csv_path = temp_csv.into_temp_path();
+        let temp_dict = NamedTempFile::new().map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
+        let temp_dict_path = temp_dict.into_temp_path();
+
+        // FIXME: `.unwrap()`ではなく、エラーとして回収する
+        let temp_csv_path = Utf8Path::from_path(temp_csv_path.as_ref()).unwrap();
+        let temp_dict_path = Utf8Path::from_path(temp_dict_path.as_ref()).unwrap();
+
+        // Mecabでユーザー辞書をコンパイル
+        // TODO: エラー（SEGV）が出るパターンを把握し、それをRust側で防ぐ。
+        mecab_dict_index(&[
+            "mecab-dict-index",
+            "-d",
+            dict_dir.as_ref(),
+            "-u",
+            temp_dict_path.as_ref(),
+            "-f",
+            "utf-8",
+            "-t",
+            "utf-8",
+            temp_csv_path.as_ref(),
+            "-q",
+        ]);
+
+        mecab
+            .load_with_userdic(dict_dir, Some(temp_dict_path))
+            .context("辞書を読み込めませんでした。")
+            .map_err(ErrorRepr::UseUserDict)
+            .map_err(Into::into)
     }
 
     // TODO: 中断可能にする
     fn use_user_dict(&self, words: &str) -> crate::Result<()> {
+        let stored = if words.is_empty() {
+            None
+        } else {
+            Some(words.to_owned())
+        };
+        *self.user_dict_words.lock().unwrap() = stored;
+
+        let mut guard = self.resources.lock().unwrap();
+        let Some(Resources { mecab, .. }) = guard.as_mut() else {
+            return Ok(());
+        };
+
         // 空の辞書を読み込もうとするとクラッシュするのでユーザー辞書なしでロード
         if words.is_empty() {
-            self.load_with_userdic(None)
+            mecab
+                .load_with_userdic(self.dict_dir.as_ref(), None)
+                .context("辞書を読み込めませんでした。")
+                .map_err(ErrorRepr::UseUserDict)
+                .map_err(Into::into)
         } else {
-            // ユーザー辞書用のcsvを作成
-            let mut temp_csv =
-                NamedTempFile::new().map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
-            temp_csv
-                .write_all(words.as_ref())
-                .map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
-            let temp_csv_path = temp_csv.into_temp_path();
-            let temp_dict = NamedTempFile::new().map_err(|e| ErrorRepr::UseUserDict(e.into()))?;
-            let temp_dict_path = temp_dict.into_temp_path();
-
-            // FIXME: `.unwrap()`ではなく、エラーとして回収する
-            let temp_csv_path = Utf8Path::from_path(temp_csv_path.as_ref()).unwrap();
-            let temp_dict_path = Utf8Path::from_path(temp_dict_path.as_ref()).unwrap();
-
-            // Mecabでユーザー辞書をコンパイル
-            // TODO: エラー（SEGV）が出るパターンを把握し、それをRust側で防ぐ。
-            mecab_dict_index(&[
-                "mecab-dict-index",
-                "-d",
-                self.dict_dir.as_ref(),
-                "-u",
-                temp_dict_path.as_ref(),
-                "-f",
-                "utf-8",
-                "-t",
-                "utf-8",
-                temp_csv_path.as_ref(),
-                "-q",
-            ]);
-
-            self.load_with_userdic(Some(temp_dict_path))
+            Self::compile_and_load_userdic(&self.dict_dir, mecab, words)
         }
     }
 
-    fn load_with_userdic(&self, dict_path: Option<&Utf8Path>) -> crate::Result<()> {
-        let Resources { mecab, .. } = &mut *self.resources.lock().unwrap();
+    fn purge_resources(&self) {
+        *self.resources.lock().unwrap() = None;
+    }
 
-        mecab
-            .load_with_userdic(self.dict_dir.as_ref(), dict_path)
-            .context("辞書を読み込めませんでした。")
-            .map_err(ErrorRepr::UseUserDict)
-            .map_err(Into::into)
+    fn is_loaded(&self) -> bool {
+        self.resources.lock().unwrap().is_some()
     }
 }
 
 impl FullcontextExtractor for Inner {
     fn extract_fullcontext(&self, text: &str) -> anyhow::Result<Vec<String>> {
+        let mut guard = self.resources.lock().unwrap();
+        if guard.is_none() {
+            let user_dict_words = self.user_dict_words.lock().unwrap().clone();
+            let loaded = Self::load_resources(&self.dict_dir, user_dict_words.as_deref())?;
+            *guard = Some(loaded);
+        }
         let Resources {
             mecab,
             njd,
             jpcommon,
-        } = &mut *self.resources.lock().unwrap();
+        } = guard.as_mut().expect("resources initialized");
 
         jpcommon.refresh();
         njd.refresh();
@@ -218,6 +269,13 @@ pub(crate) mod blocking {
             let words = &user_dict.to_mecab_format();
             self.0.use_user_dict(words)
         }
+
+        #[doc(hidden)]
+        pub fn purge_resources_on_empty(&self) {
+            if crate::core::memory_config::MemoryConfig::from_env().purge_jtalk_on_empty {
+                self.0.purge_resources();
+            }
+        }
     }
 
     impl FullcontextExtractor for self::OpenJtalk {
@@ -240,6 +298,7 @@ pub(crate) mod blocking {
             let Self(inner) = self;
             let Inner {
                 resources,
+                user_dict_words: _,
                 dict_dir,
             } = &**inner;
             fmt.debug_struct("OpenJtalk")
@@ -434,5 +493,24 @@ mod tests {
             let result = open_jtalk.0.extract_fullcontext(text);
             assert_debug_fmt_eq!(expected, result);
         }
+    }
+
+    #[tokio::test]
+    async fn lazy_load_purge_and_reload_works() {
+        let open_jtalk = super::nonblocking::OpenJtalk::new(OPEN_JTALK_DIC_DIR)
+            .await
+            .unwrap();
+        assert!(!open_jtalk.0.0.is_loaded());
+
+        let first = open_jtalk.0.extract_fullcontext("こんにちは、ヒホです。").unwrap();
+        assert!(open_jtalk.0.0.is_loaded());
+        assert_eq!(first, testdata_hello_hiho());
+
+        open_jtalk.0.purge_resources_on_empty();
+        assert!(!open_jtalk.0.0.is_loaded());
+
+        let reloaded = open_jtalk.0.extract_fullcontext("こんにちは、ヒホです。").unwrap();
+        assert!(open_jtalk.0.0.is_loaded());
+        assert_eq!(reloaded, testdata_hello_hiho());
     }
 }

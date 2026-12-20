@@ -3,7 +3,12 @@
 //! All knobs are read via `VV_CORE_*` environment variables so that the C ABI
 //! (`voicevox_core.h`) stays 100% compatible with upstream `0.17.1`.
 
-use std::env;
+use std::{env, sync::OnceLock};
+
+/// Default maximum vocoder chunk size in audio feature frames (~2.67s at 93.75 fps).
+pub(crate) const DEFAULT_DECODE_CHUNK_FRAMES: usize = 250;
+
+static RESOLVED_CONFIG: OnceLock<MemoryConfig> = OnceLock::new();
 
 /// CPU execution provider arena allocation strategy for ONNX Runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +32,9 @@ pub(crate) struct MemoryConfig {
     pub(crate) talk_only: bool,
     pub(crate) lazy_jtalk: bool,
     pub(crate) purge_jtalk_on_empty: bool,
+    pub(crate) decode_chunk_frames: usize,
+    pub(crate) ort_disable_prepacking: bool,
+    pub(crate) purge_allocator: bool,
 }
 
 impl Default for MemoryConfig {
@@ -38,14 +46,27 @@ impl Default for MemoryConfig {
             talk_only: true,
             lazy_jtalk: true,
             purge_jtalk_on_empty: true,
+            decode_chunk_frames: DEFAULT_DECODE_CHUNK_FRAMES,
+            ort_disable_prepacking: false,
+            purge_allocator: true,
         }
     }
 }
 
 impl MemoryConfig {
+    /// Returns the process-wide cached memory configuration resolved once from the environment.
+    pub(crate) fn get() -> &'static Self {
+        RESOLVED_CONFIG.get_or_init(Self::from_env)
+    }
+
     /// Reads configuration from the current process environment.
     pub(crate) fn from_env() -> Self {
         Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Returns whether allocator dirty pages should be purged on model load/unload transitions.
+    pub(crate) const fn should_purge_allocator(&self) -> bool {
+        self.purge_allocator && !matches!(self.ort_arena, OrtArenaMode::Default)
     }
 
     fn from_lookup<F>(lookup: F) -> Self
@@ -78,6 +99,18 @@ impl MemoryConfig {
                 .as_deref()
                 .and_then(parse_bool)
                 .unwrap_or(defaults.purge_jtalk_on_empty),
+            decode_chunk_frames: lookup("VV_CORE_DECODE_CHUNK_FRAMES")
+                .as_deref()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(defaults.decode_chunk_frames),
+            ort_disable_prepacking: lookup("VV_CORE_ORT_DISABLE_PREPACKING")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.ort_disable_prepacking),
+            purge_allocator: lookup("VV_CORE_PURGE_ALLOCATOR")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.purge_allocator),
         }
     }
 }
@@ -103,7 +136,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{MemoryConfig, OrtArenaMode};
+    use super::{DEFAULT_DECODE_CHUNK_FRAMES, MemoryConfig, OrtArenaMode};
 
     #[test]
     fn defaults_match_low_memory_profile() {
@@ -114,6 +147,10 @@ mod tests {
         assert!(cfg.talk_only);
         assert!(cfg.lazy_jtalk);
         assert!(cfg.purge_jtalk_on_empty);
+        assert_eq!(cfg.decode_chunk_frames, DEFAULT_DECODE_CHUNK_FRAMES);
+        assert!(!cfg.ort_disable_prepacking);
+        assert!(cfg.purge_allocator);
+        assert!(cfg.should_purge_allocator());
     }
 
     #[test]
@@ -125,6 +162,9 @@ mod tests {
             ("VV_CORE_TALK_ONLY", "0"),
             ("VV_CORE_LAZY_JTALK", "no"),
             ("VV_CORE_PURGE_JTALK_ON_EMPTY", "off"),
+            ("VV_CORE_DECODE_CHUNK_FRAMES", "128"),
+            ("VV_CORE_ORT_DISABLE_PREPACKING", "1"),
+            ("VV_CORE_PURGE_ALLOCATOR", "false"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.ort_arena, OrtArenaMode::Shared);
@@ -133,11 +173,28 @@ mod tests {
         assert!(!cfg.talk_only);
         assert!(!cfg.lazy_jtalk);
         assert!(!cfg.purge_jtalk_on_empty);
+        assert_eq!(cfg.decode_chunk_frames, 128);
+        assert!(cfg.ort_disable_prepacking);
+        assert!(!cfg.purge_allocator);
+        assert!(!cfg.should_purge_allocator());
+
+        let zero_chunk = HashMap::from([
+            ("VV_CORE_ORT_ARENA", "default"),
+            ("VV_CORE_DECODE_CHUNK_FRAMES", "0"),
+            ("VV_CORE_PURGE_ALLOCATOR", "true"),
+        ]);
+        let upstream_like =
+            MemoryConfig::from_lookup(|k| zero_chunk.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(upstream_like.decode_chunk_frames, 0);
+        assert!(!upstream_like.should_purge_allocator());
 
         let invalid = HashMap::from([
             ("VV_CORE_ORT_ARENA", "bogus"),
             ("VV_CORE_GLOBAL_THREADS", "not-a-number"),
             ("VV_CORE_TALK_ONLY", "maybe"),
+            ("VV_CORE_DECODE_CHUNK_FRAMES", "-5"),
+            ("VV_CORE_ORT_DISABLE_PREPACKING", "dunno"),
+            ("VV_CORE_PURGE_ALLOCATOR", "dunno"),
         ]);
         let fallback = MemoryConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_owned()));
         assert_eq!(fallback, MemoryConfig::default());

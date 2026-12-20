@@ -189,7 +189,7 @@ fn setup(
         warn!("`ort::set_api` already executed");
     }
 
-    let mem_cfg = MemoryConfig::from_env();
+    let mem_cfg = MemoryConfig::get();
     let mut env_builder = ort::init().with_name(env!("CARGO_PKG_NAME"));
     if mem_cfg.global_threads > 0 {
         let tp = GlobalThreadPoolOptions::default()
@@ -385,10 +385,16 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         static IS_VOICEVOX_ONNXRUNTIME: LazyLock<bool> =
             LazyLock::new(|| ort::info().starts_with("VOICEVOX ORT Build Info: "));
 
-        let mem_cfg = MemoryConfig::from_env();
+        let mem_cfg = MemoryConfig::get();
         let mut builder = ort::session::Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level1)
             .map_err(ort::Error::<()>::from)?;
+
+        if mem_cfg.ort_disable_prepacking {
+            builder = builder
+                .with_config_entry("session.disable_prepacking", "1")
+                .map_err(ort::Error::<()>::from)?;
+        }
 
         if mem_cfg.global_threads == 0 {
             builder = builder
@@ -618,7 +624,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
 }
 
 fn build_shrink_run_options() -> anyhow::Result<Option<RunOptions>> {
-    let mem_cfg = MemoryConfig::from_env();
+    let mem_cfg = MemoryConfig::get();
     if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
         let mut run_options = RunOptions::new()?;
         run_options.add_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")?;

@@ -1,7 +1,11 @@
-use std::{collections::HashMap, fmt::Display, marker::PhantomData, sync::Arc};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::{fmt::Display, marker::PhantomData, sync::Arc};
 
 use anyhow::bail;
-use enum_map::{Enum as _, EnumMap};
+#[cfg(test)]
+use enum_map::Enum as _;
+use enum_map::EnumMap;
 use itertools::Itertools as _;
 
 use crate::error::ErrorRepr;
@@ -16,6 +20,32 @@ pub(crate) struct InferenceSessionSet<R: InferenceRuntime, D: InferenceDomain>(
 );
 
 impl<R: InferenceRuntime, D: InferenceDomain> InferenceSessionSet<R, D> {
+    pub(in super::super) fn from_sessions(
+        sessions: EnumMap<D::Operation, Arc<R::Session>>,
+    ) -> Self {
+        Self(sessions)
+    }
+
+    pub(in super::super) fn new_single_session(
+        rt: &R,
+        op: D::Operation,
+        model_bytes: ModelBytes,
+        option: InferenceSessionOptions,
+    ) -> anyhow::Result<Arc<R::Session>> {
+        let (expected_input_param_infos, expected_output_param_infos) =
+            <D::Operation as InferenceOperation>::PARAM_INFOS[op];
+
+        let (sess, actual_input_param_infos, actual_output_param_infos) =
+            rt.new_session(&model_bytes, option)?;
+        drop(model_bytes);
+
+        check_param_infos(expected_input_param_infos, &actual_input_param_infos)?;
+        check_param_infos(expected_output_param_infos, &actual_output_param_infos)?;
+
+        Ok(sess.into())
+    }
+
+    #[cfg(test)]
     pub(in super::super) fn new(
         rt: &R,
         model_bytes: EnumMap<D::Operation, ModelBytes>,
@@ -24,52 +54,42 @@ impl<R: InferenceRuntime, D: InferenceDomain> InferenceSessionSet<R, D> {
         let mut sessions = model_bytes
             .into_iter()
             .map(|(op, model_bytes)| {
-                let (expected_input_param_infos, expected_output_param_infos) =
-                    <D::Operation as InferenceOperation>::PARAM_INFOS[op];
-
-                let (sess, actual_input_param_infos, actual_output_param_infos) =
-                    rt.new_session(&model_bytes, options[op])?;
-                drop(model_bytes);
-
-                check_param_infos(expected_input_param_infos, &actual_input_param_infos)?;
-                check_param_infos(expected_output_param_infos, &actual_output_param_infos)?;
-
-                Ok((op.into_usize(), sess.into()))
+                let sess = Self::new_single_session(rt, op, model_bytes, options[op])?;
+                Ok((op.into_usize(), sess))
             })
             .collect::<anyhow::Result<HashMap<_, _>>>()?;
 
-        return Ok(Self(EnumMap::<D::Operation, _>::from_fn(|k| {
+        Ok(Self(EnumMap::<D::Operation, _>::from_fn(|k| {
             sessions.remove(&k.into_usize()).expect("should exist")
-        })));
-
-        fn check_param_infos<D: PartialEq + Display>(
-            expected: &[ParamInfo<D>],
-            actual: &[ParamInfo<D>],
-        ) -> anyhow::Result<()> {
-            if !(expected.len() == actual.len()
-                && itertools::zip_eq(expected, actual)
-                    .all(|(expected, actual)| expected.accepts(actual)))
-            {
-                let expected = display_param_infos(expected);
-                let actual = display_param_infos(actual);
-                bail!("expected {{{expected}}}, got {{{actual}}}")
-            }
-            Ok(())
-        }
-
-        fn display_param_infos(infos: &[ParamInfo<impl Display>]) -> impl Display {
-            infos
-                .iter()
-                .map(|ParamInfo { name, dt, ndim }| {
-                    let brackets = match *ndim {
-                        Some(ndim) => &"[]".repeat(ndim),
-                        None => "[]...",
-                    };
-                    format!("{name}: {dt}{brackets}")
-                })
-                .join(", ")
-        }
+        })))
     }
+}
+
+fn check_param_infos<D: PartialEq + Display>(
+    expected: &[ParamInfo<D>],
+    actual: &[ParamInfo<D>],
+) -> anyhow::Result<()> {
+    if !(expected.len() == actual.len()
+        && itertools::zip_eq(expected, actual).all(|(expected, actual)| expected.accepts(actual)))
+    {
+        let expected = display_param_infos(expected);
+        let actual = display_param_infos(actual);
+        bail!("expected {{{expected}}}, got {{{actual}}}")
+    }
+    Ok(())
+}
+
+fn display_param_infos(infos: &[ParamInfo<impl Display>]) -> impl Display {
+    infos
+        .iter()
+        .map(|ParamInfo { name, dt, ndim }| {
+            let brackets = match *ndim {
+                Some(ndim) => &"[]".repeat(ndim),
+                None => "[]...",
+            };
+            format!("{name}: {dt}{brackets}")
+        })
+        .join(", ")
 }
 
 // `<EnumMap<_, _> as Clone>`に頼ろうとすると`<D::Operation as Enum>::Array<Arc<R::Session>>: Clone`

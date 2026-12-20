@@ -185,32 +185,7 @@ struct LoadVoiceModelOptions {
     on_existing: OnExistingVoiceModelId,
 }
 
-trait AsyncExt: infer::AsyncExt {
-    async fn unblock<T, F>(f: F) -> T
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static;
-}
-
-impl AsyncExt for SingleTasked {
-    async fn unblock<T, F>(f: F) -> T
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        f()
-    }
-}
-
-impl AsyncExt for BlockingThreadPool {
-    async fn unblock<T, F>(f: F) -> T
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        ::blocking::unblock(f).await
-    }
-}
+use infer::AsyncExt;
 
 #[derive(derive_more::Debug)]
 struct Inner<T, A: Async> {
@@ -400,14 +375,15 @@ trait AsInner {
             return Ok(());
         }
 
-        let model_bytes = model.read_inference_models().await?;
+        self.status()
+            .ensure_acceptable(model.header(), options.on_existing)?;
 
-        let status = self.status().clone();
-        let header = model.header().clone();
-        Self::Async::unblock(move || {
-            status.insert_model(&header, model_bytes, options.on_existing)
-        })
-        .await
+        let session_sets = model
+            .read_and_create_session_sets(self.status().rt, self.status().session_options())
+            .await?;
+
+        self.status()
+            .insert_session_sets(model.header(), session_sets, options.on_existing)
     }
 
     fn unload_voice_model(&self, voice_model_id: VoiceModelId) -> crate::Result<()> {

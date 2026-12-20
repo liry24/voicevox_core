@@ -34,6 +34,11 @@ pub(crate) trait Async: 'static {
     async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>>;
 
     async fn write(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> io::Result<()>;
+
+    async fn unblock<T, F>(f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static;
 }
 
 pub(crate) trait Mutex<T>: From<T> + Send + Sync + Unpin {
@@ -66,6 +71,14 @@ impl Async for SingleTasked {
 
     async fn write(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> io::Result<()> {
         std::fs::write(path, content)
+    }
+
+    async fn unblock<T, F>(f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        f()
     }
 }
 
@@ -130,6 +143,14 @@ impl Async for BlockingThreadPool {
 
     async fn write(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> io::Result<()> {
         async_fs::write(path, content).await
+    }
+
+    async fn unblock<T, F>(f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        blocking::unblock(f).await
     }
 }
 

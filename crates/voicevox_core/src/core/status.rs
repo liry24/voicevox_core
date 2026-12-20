@@ -4,7 +4,9 @@ use std::{
     marker::PhantomData,
 };
 
-use duplicate::{duplicate, duplicate_item};
+use duplicate::duplicate_item;
+#[cfg(test)]
+use duplicate::duplicate;
 use educe::Educe;
 use enum_map::EnumMap;
 use indexmap::IndexMap;
@@ -31,7 +33,7 @@ use super::{
     },
     metas::{self, CharacterMeta, StyleId, StyleMeta, VoiceModelMeta},
     voice_model::{
-        ModelBytesWithInnerVoiceIdsByDomain, VoiceModelHeader, VoiceModelId,
+        VoiceModelHeader, VoiceModelId,
         manifest::{InnerVoiceId, StyleIdToInnerVoiceId},
     },
 };
@@ -130,16 +132,42 @@ impl<R: InferenceRuntime> Status<R> {
         }
     }
 
-    pub(crate) fn insert_model(
+    pub(crate) fn ensure_acceptable(
         &self,
         model_header: &VoiceModelHeader,
-        model_contents: InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain>,
         on_existing: OnExistingVoiceModelId,
-    ) -> crate::Result<()> {
+    ) -> LoadModelResult<()> {
         self.loaded_models
             .lock()
             .unwrap()
-            .ensure_acceptable(model_header, on_existing)?;
+            .ensure_acceptable(model_header, on_existing)
+    }
+
+    pub(crate) fn session_options(&self) -> &InferenceDomainMap<SessionOptionsByDomain> {
+        &self.session_options
+    }
+
+    pub(crate) fn insert_session_sets(
+        &self,
+        model_header: &VoiceModelHeader,
+        session_sets_with_inner_ids: InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>,
+        on_existing: OnExistingVoiceModelId,
+    ) -> crate::Result<()> {
+        self.loaded_models.lock().unwrap().insert(
+            model_header,
+            session_sets_with_inner_ids,
+            on_existing,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_model(
+        &self,
+        model_header: &VoiceModelHeader,
+        model_contents: InferenceDomainMap<super::voice_model::ModelBytesWithInnerVoiceIdsByDomain>,
+        on_existing: OnExistingVoiceModelId,
+    ) -> crate::Result<()> {
+        self.ensure_acceptable(model_header, on_existing)?;
 
         let session_sets_with_inner_ids = model_contents
             .create_session_sets(self.rt, &self.session_options)
@@ -149,12 +177,7 @@ impl<R: InferenceRuntime> Status<R> {
                 source: Some(source),
             })?;
 
-        self.loaded_models.lock().unwrap().insert(
-            model_header,
-            session_sets_with_inner_ids,
-            on_existing,
-        )?;
-        Ok(())
+        self.insert_session_sets(model_header, session_sets_with_inner_ids, on_existing)
     }
 
     pub(crate) fn unload_model(&self, voice_model_id: VoiceModelId) -> crate::Result<()> {
@@ -484,7 +507,8 @@ impl<R: InferenceRuntime> InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomai
     }
 }
 
-impl InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain> {
+#[cfg(test)]
+impl InferenceDomainMap<super::voice_model::ModelBytesWithInnerVoiceIdsByDomain> {
     fn create_session_sets<R: InferenceRuntime>(
         self,
         rt: &R,
@@ -516,10 +540,10 @@ impl InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain> {
     }
 }
 
-type SessionOptionsByDomain =
+pub(super) type SessionOptionsByDomain =
     inference_domain_map_values!(for<D> EnumMap<D::Operation, InferenceSessionOptions>);
 
-type SessionSetsWithInnerVoiceIdsByDomain<R> =
+pub(super) type SessionSetsWithInnerVoiceIdsByDomain<R> =
     inference_domain_map_values!(for<D> Option<(StyleIdToInnerVoiceId, InferenceSessionSet<R, D>)>);
 
 #[cfg(test)]

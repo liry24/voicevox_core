@@ -17,7 +17,6 @@ use derive_more::From;
 use easy_ext::ext;
 use enum_map::{Enum, EnumMap};
 use futures_io::{AsyncBufRead, AsyncRead, AsyncSeek};
-use futures_util::future::{OptionFuture, TryFutureExt as _};
 use itertools::Itertools as _;
 use ouroboros::self_referencing;
 use serde::Deserialize;
@@ -29,12 +28,16 @@ use crate::{
     error::{LoadModelError, LoadModelErrorKind, LoadModelResult},
 };
 
-use super::infer::{
-    InferenceDomain,
-    domains::{
-        FrameDecodeDomain, InferenceDomainMap, SingingTeacherDomain, StreamingTalkDomain,
-        TalkDomain, inference_domain_map, inference_domain_map_values,
+use super::{
+    infer::{
+        InferenceDomain, InferenceRuntime, InferenceSessionOptions,
+        domains::{
+            FrameDecodeDomain, InferenceDomainMap, SingingTeacherDomain, StreamingTalkDomain,
+            TalkDomain, inference_domain_map, inference_domain_map_values,
+        },
+        session_set::InferenceSessionSet,
     },
+    status::{SessionOptionsByDomain, SessionSetsWithInnerVoiceIdsByDomain},
 };
 
 use self::{
@@ -45,6 +48,7 @@ use self::{
     },
 };
 
+#[cfg(test)]
 pub(super) type ModelBytesWithInnerVoiceIdsByDomain = inference_domain_map_values!(
     for<D> Option<(StyleIdToInnerVoiceId, EnumMap<D::Operation, ModelBytes>)>
 );
@@ -78,6 +82,16 @@ pub(super) type ModelBytesWithInnerVoiceIdsByDomain = inference_domain_map_value
 )]
 pub struct VoiceModelId(pub Uuid);
 
+pub(crate) struct CachedZipReader<R>(
+    async_zip::base::read::seek::ZipFileReader<futures_util::io::BufReader<R>>,
+);
+
+impl<R> Debug for CachedZipReader<R> {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("CachedZipReader").finish_non_exhaustive()
+    }
+}
+
 #[self_referencing]
 pub(crate) struct Inner<A: Async> {
     header: Arc<VoiceModelHeader>,
@@ -86,7 +100,7 @@ pub(crate) struct Inner<A: Async> {
     #[not_covariant]
     inference_model_entries: InferenceDomainMap<InferenceModelEntries<'this>>,
 
-    zip: A::Mutex<A::RoFile>,
+    zip: A::Mutex<CachedZipReader<A::RoFile>>,
 }
 
 impl<A: Async> Inner<A> {
@@ -170,7 +184,7 @@ impl<A: Async> Inner<A> {
                         .into()
                     })
             },
-            zip: zip.into_inner().into_inner().into(),
+            zip: CachedZipReader(zip).into(),
         }
         .try_build();
 
@@ -220,39 +234,29 @@ impl<A: Async> Inner<A> {
         self.borrow_header()
     }
 
-    pub(crate) async fn read_inference_models(
+    pub(crate) async fn read_and_create_session_sets<R>(
         &self,
-    ) -> LoadModelResult<InferenceDomainMap<ModelBytesWithInnerVoiceIdsByDomain>> {
+        rt: &'static R,
+        session_options: &InferenceDomainMap<SessionOptionsByDomain>,
+    ) -> LoadModelResult<InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>>
+    where
+        R: InferenceRuntime + Sync,
+        R::Session: Send + Sync + 'static,
+    {
         let path = &self.borrow_header().path;
 
-        let error = |context, source| LoadModelError {
+        let read_error = |filename: &str, source| LoadModelError {
             path: path.to_owned(),
-            context,
+            context: LoadModelErrorKind::ReadZipEntry {
+                filename: filename.to_owned(),
+            },
             source: Some(source),
         };
-
-        let zip = &mut *self.borrow_zip().lock().await;
-        let mut zip = async_zip::base::read::seek::ZipFileReader::with_bufreader(zip)
-            .await
-            .map_err(|source| error(LoadModelErrorKind::OpenZipFile, source.into()))?;
-
-        macro_rules! read_file {
-            ($entry:expr $(,)?) => {{
-                let (index, ModelFile { r#type, filename }): (usize, ModelFile) = $entry;
-                let bytes = zip
-                    .read_file(index)
-                    .map_err(move |source| {
-                        error(
-                            LoadModelErrorKind::ReadZipEntry {
-                                filename: (*filename).to_owned(),
-                            },
-                            source,
-                        )
-                    })
-                    .await?;
-                ModelBytes::new(r#type, bytes)
-            }};
-        }
+        let invalid_data_error = |source| LoadModelError {
+            path: path.to_owned(),
+            context: LoadModelErrorKind::InvalidModelData,
+            source: Some(source),
+        };
 
         let InferenceDomainMap {
             mut talk,
@@ -275,84 +279,90 @@ impl<A: Async> Inner<A> {
             }
         }
 
-        let talk = OptionFuture::from(talk.map(async |(entries, style_id_to_inner_voice_id)| {
-            let [predict_duration, predict_intonation, decode] = entries.into_array();
+        let zip = &mut self.borrow_zip().lock().await.0;
 
-            let predict_duration = read_file!(predict_duration);
-            let predict_intonation = read_file!(predict_intonation);
-            let decode = read_file!(decode);
+        async fn load_domain<A, R, D>(
+            zip: &mut async_zip::base::read::seek::ZipFileReader<
+                futures_util::io::BufReader<A::RoFile>,
+            >,
+            domain: Option<(
+                EnumMap<D::Operation, (usize, ModelFile)>,
+                StyleIdToInnerVoiceId,
+            )>,
+            rt: &'static R,
+            options: &EnumMap<D::Operation, InferenceSessionOptions>,
+            read_error: impl Fn(&str, anyhow::Error) -> LoadModelError,
+            invalid_data_error: impl Fn(anyhow::Error) -> LoadModelError,
+        ) -> LoadModelResult<Option<(StyleIdToInnerVoiceId, InferenceSessionSet<R, D>)>>
+        where
+            A: Async,
+            R: InferenceRuntime + Sync,
+            R::Session: Send + Sync + 'static,
+            D: InferenceDomain + 'static,
+            D::Operation: Send + 'static,
+        {
+            let Some((entries, style_id_to_inner_voice_id)) = domain else {
+                return Ok(None);
+            };
 
-            let model_bytes = EnumMap::from_array([predict_duration, predict_intonation, decode]);
+            let mut built = HashMap::with_capacity(entries.len());
+            for (op, (index, ModelFile { r#type, filename })) in entries {
+                let raw_bytes = zip
+                    .read_file(index)
+                    .await
+                    .map_err(|source| read_error(&filename, source))?;
+                let model_bytes = ModelBytes::new(r#type, raw_bytes);
+                let opt = options[op];
+                let sess = A::unblock(move || {
+                    InferenceSessionSet::<R, D>::new_single_session(rt, op, model_bytes, opt)
+                })
+                .await
+                .map_err(&invalid_data_error)?;
+                built.insert(op.into_usize(), sess);
+            }
 
-            Ok((style_id_to_inner_voice_id, model_bytes))
-        }))
-        .await
-        .transpose()?;
+            let session_set = InferenceSessionSet::from_sessions(EnumMap::from_fn(|k: D::Operation| {
+                built.remove(&k.into_usize()).expect("should exist")
+            }));
+            Ok(Some((style_id_to_inner_voice_id, session_set)))
+        }
 
-        let streaming_talk = OptionFuture::from(streaming_talk.map(
-            async |(entries, style_id_to_inner_voice_id)| {
-                let [
-                    predict_duration,
-                    predict_intonation,
-                    predict_spectrogram,
-                    run_vocoder,
-                ] = entries.into_array();
-
-                let predict_duration = read_file!(predict_duration);
-                let predict_intonation = read_file!(predict_intonation);
-                let predict_spectrogram = read_file!(predict_spectrogram);
-                let run_vocoder = read_file!(run_vocoder);
-
-                let model_bytes = EnumMap::from_array([
-                    predict_duration,
-                    predict_intonation,
-                    predict_spectrogram,
-                    run_vocoder,
-                ]);
-
-                Ok((style_id_to_inner_voice_id, model_bytes))
-            },
-        ))
-        .await
-        .transpose()?;
-
-        let singing_teacher = OptionFuture::from(singing_teacher.map(
-            async |(entries, style_id_to_inner_voice_id)| {
-                let [
-                    predict_sing_consonant_length,
-                    predict_sing_f0,
-                    predict_sing_volume,
-                ] = entries.into_array();
-
-                let predict_sing_consonant_length = read_file!(predict_sing_consonant_length);
-                let predict_sing_f0 = read_file!(predict_sing_f0);
-                let predict_sing_volume = read_file!(predict_sing_volume);
-
-                let model_bytes = EnumMap::from_array([
-                    predict_sing_consonant_length,
-                    predict_sing_f0,
-                    predict_sing_volume,
-                ]);
-
-                Ok((style_id_to_inner_voice_id, model_bytes))
-            },
-        ))
-        .await
-        .transpose()?;
-
-        let frame_decode = OptionFuture::from(frame_decode.map(
-            async |(entries, style_id_to_inner_voice_id)| {
-                let [sf_decode] = entries.into_array();
-
-                let sf_decode = read_file!(sf_decode);
-
-                let model_bytes = EnumMap::from_array([sf_decode]);
-
-                Ok((style_id_to_inner_voice_id, model_bytes))
-            },
-        ))
-        .await
-        .transpose()?;
+        let talk = load_domain::<A, R, TalkDomain>(
+            zip,
+            talk,
+            rt,
+            &session_options.talk,
+            &read_error,
+            &invalid_data_error,
+        )
+        .await?;
+        let streaming_talk = load_domain::<A, R, StreamingTalkDomain>(
+            zip,
+            streaming_talk,
+            rt,
+            &session_options.streaming_talk,
+            &read_error,
+            &invalid_data_error,
+        )
+        .await?;
+        let singing_teacher = load_domain::<A, R, SingingTeacherDomain>(
+            zip,
+            singing_teacher,
+            rt,
+            &session_options.singing_teacher,
+            &read_error,
+            &invalid_data_error,
+        )
+        .await?;
+        let frame_decode = load_domain::<A, R, FrameDecodeDomain>(
+            zip,
+            frame_decode,
+            rt,
+            &session_options.frame_decode,
+            &read_error,
+            &invalid_data_error,
+        )
+        .await?;
 
         Ok(InferenceDomainMap {
             talk,
@@ -366,7 +376,7 @@ impl<A: Async> Inner<A> {
 impl<A: Async> Inner<A> {
     fn fill_debug_struct_body(&self, mut fmt: fmt::DebugStruct<'_, '_>) -> fmt::Result
     where
-        A::Mutex<A::RoFile>: Debug,
+        A::Mutex<CachedZipReader<A::RoFile>>: Debug,
     {
         fmt.field("header", self.header());
         self.with_inference_model_entries(|inference_model_entries| {
@@ -691,7 +701,7 @@ pub(crate) mod nonblocking {
         /// VVMファイルを閉じる。
         pub async fn close(self) -> (VoiceModelId, VoiceModelMeta) {
             let heads = self.0.into_heads();
-            heads.zip.into_inner().close().await;
+            heads.zip.into_inner().0.into_inner().into_inner().close().await;
             (heads.header.manifest.id, heads.header.metas.clone())
         }
 

@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build and runtime dependencies
         run: |
@@ -31,14 +31,17 @@ jobs:
         uses: ./.github/actions/rust-toolchain-from-file
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      - name: Run unit tests (memory_config & status)
+      - name: Run unit tests (memory_config, status, voice_model, audio_file, chunker)
         env:
           VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
         run: |
           cargo test -p voicevox_core --lib --features load-onnxruntime memory_config::
           cargo test -p voicevox_core --lib --features load-onnxruntime core::status::tests::
+          cargo test -p voicevox_core --lib --features load-onnxruntime core::voice_model::tests::
+          cargo test -p voicevox_core --lib --features load-onnxruntime engine::audio_file::tests::
+          cargo test -p voicevox_core --lib --features load-onnxruntime vocoder_chunk_ranges_cover_utterance_and_prefer_silence
 
       - name: Build libvoicevox_core.so (c-api profile)
         env:
@@ -109,7 +112,8 @@ jobs:
             env \
             MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
             "$@" \
-            /tmp/vvtest/smoke_rss "${ORT_SO}" "${DICT_DIR}" "${VVM}" "/tmp/vvtest/${label}.wav"
+            /tmp/vvtest/smoke_rss "${ORT_SO}" "${DICT_DIR}" "${VVM}" \
+              "/tmp/vvtest/${label}.wav" "/tmp/vvtest/${label}_long.wav"
           }
 
           run_case "upstream_default" \
@@ -118,7 +122,10 @@ jobs:
             VV_CORE_GLOBAL_THREADS=0 \
             VV_CORE_TALK_ONLY=false \
             VV_CORE_LAZY_JTALK=false \
-            VV_CORE_PURGE_JTALK_ON_EMPTY=false
+            VV_CORE_PURGE_JTALK_ON_EMPTY=false \
+            VV_CORE_DECODE_CHUNK_FRAMES=0 \
+            VV_CORE_ORT_DISABLE_PREPACKING=false \
+            VV_CORE_PURGE_ALLOCATOR=false
 
           run_case "fork_disabled" \
             VV_CORE_ORT_ARENA=disabled \
@@ -126,7 +133,21 @@ jobs:
             VV_CORE_GLOBAL_THREADS=2 \
             VV_CORE_TALK_ONLY=true \
             VV_CORE_LAZY_JTALK=true \
-            VV_CORE_PURGE_JTALK_ON_EMPTY=true
+            VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+            VV_CORE_DECODE_CHUNK_FRAMES=250 \
+            VV_CORE_ORT_DISABLE_PREPACKING=false \
+            VV_CORE_PURGE_ALLOCATOR=true
+
+          run_case "fork_disabled_no_prepack" \
+            VV_CORE_ORT_ARENA=disabled \
+            VV_CORE_ARENA_SHRINK=true \
+            VV_CORE_GLOBAL_THREADS=2 \
+            VV_CORE_TALK_ONLY=true \
+            VV_CORE_LAZY_JTALK=true \
+            VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+            VV_CORE_DECODE_CHUNK_FRAMES=250 \
+            VV_CORE_ORT_DISABLE_PREPACKING=true \
+            VV_CORE_PURGE_ALLOCATOR=true
 
           run_case "fork_shared" \
             VV_CORE_ORT_ARENA=shared \
@@ -134,7 +155,10 @@ jobs:
             VV_CORE_GLOBAL_THREADS=2 \
             VV_CORE_TALK_ONLY=true \
             VV_CORE_LAZY_JTALK=true \
-            VV_CORE_PURGE_JTALK_ON_EMPTY=true
+            VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+            VV_CORE_DECODE_CHUNK_FRAMES=250 \
+            VV_CORE_ORT_DISABLE_PREPACKING=false \
+            VV_CORE_PURGE_ALLOCATOR=true
 
           python3 - << 'PY'
           import struct, wave
@@ -147,17 +171,26 @@ jobs:
                   return params, samples
 
           base_p, base_s = read_pcm("/tmp/vvtest/upstream_default.wav")
-          for name in ("fork_disabled", "fork_shared"):
+          base_lp, base_ls = read_pcm("/tmp/vvtest/upstream_default_long.wav")
+          for name in ("fork_disabled", "fork_disabled_no_prepack", "fork_shared"):
               p, s = read_pcm(f"/tmp/vvtest/{name}.wav")
               assert p[:3] == base_p[:3], f"{name} wav format mismatch: {p} vs {base_p}"
               assert len(s) == len(base_s), f"{name} length mismatch: {len(s)} vs {len(base_s)}"
               max_diff = max(abs(a - b) for a, b in zip(base_s, s))
-              print(f"PCM_PARITY mode={name} samples={len(s)} max_abs_diff={max_diff}")
-              assert max_diff <= 16, f"{name} PCM diff too large: {max_diff}"
+              print(f"PCM_PARITY_SHORT mode={name} samples={len(s)} max_abs_diff={max_diff}")
+              assert max_diff <= 16, f"{name} short PCM diff too large: {max_diff}"
+
+              lp, ls = read_pcm(f"/tmp/vvtest/{name}_long.wav")
+              assert lp[:3] == base_lp[:3], f"{name} long wav format mismatch: {lp} vs {base_lp}"
+              assert len(ls) == len(base_ls), f"{name} long length mismatch: {len(ls)} vs {base_ls}"
+              ldiffs = [abs(a - b) for a, b in zip(base_ls, ls)]
+              lmax = max(ldiffs)
+              lmean = sum(ldiffs) / len(ldiffs)
+              print(f"PCM_PARITY_LONG mode={name} samples={len(ls)} max_abs_diff={lmax} mean_abs_diff={lmean:.4f}")
           PY
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: voicevox_core-linux-x64-${{ steps.pkg.outputs.tag }}
           path: |

@@ -150,6 +150,7 @@ impl Inner {
         *self.resources.lock().unwrap() = None;
     }
 
+    #[cfg(test)]
     fn is_loaded(&self) -> bool {
         self.resources.lock().unwrap().is_some()
     }

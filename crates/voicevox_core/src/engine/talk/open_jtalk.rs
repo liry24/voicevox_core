@@ -45,7 +45,7 @@ impl Inner {
             return Err(ErrorRepr::NotLoadedOpenjtalkDict.into());
         }
 
-        let resources = if crate::core::memory_config::MemoryConfig::from_env().lazy_jtalk {
+        let resources = if crate::core::memory_config::MemoryConfig::get().lazy_jtalk {
             None
         } else {
             Some(Self::load_resources(&dict_dir, None)?)
@@ -272,7 +272,7 @@ pub(crate) mod blocking {
 
         #[doc(hidden)]
         pub fn purge_resources_on_empty(&self) {
-            if crate::core::memory_config::MemoryConfig::from_env().purge_jtalk_on_empty {
+            if crate::core::memory_config::MemoryConfig::get().purge_jtalk_on_empty {
                 self.0.purge_resources();
             }
         }

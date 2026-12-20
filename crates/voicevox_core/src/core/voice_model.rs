@@ -265,10 +265,12 @@ impl<A: Async> Inner<A> {
                 .map(inference_domain_map!(|e| e.as_ref().map(Into::into)))
         });
 
-        if super::memory_config::MemoryConfig::from_env().talk_only {
+        if super::memory_config::MemoryConfig::get().talk_only {
             singing_teacher = None;
             frame_decode = None;
-            if streaming_talk.is_some() {
+            if streaming_talk.is_some()
+                && self.borrow_header().streaming_talk_covers_all_talk_styles()
+            {
                 talk = None;
             }
         }
@@ -514,6 +516,21 @@ impl VoiceModelHeader {
             metas,
             path: path.to_owned(),
         })
+    }
+
+    pub(super) fn streaming_talk_covers_all_talk_styles(&self) -> bool {
+        let streaming_ids: std::collections::HashSet<_> = self
+            .metas
+            .iter()
+            .flat_map(|c| &c.styles)
+            .filter(|s| s.r#type == StyleType::StreamingTalk)
+            .map(|s| s.id)
+            .collect();
+        self.metas
+            .iter()
+            .flat_map(|c| &c.styles)
+            .filter(|s| s.r#type == StyleType::Talk)
+            .all(|s| streaming_ids.contains(&s.id))
     }
 }
 

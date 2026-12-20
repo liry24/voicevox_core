@@ -15,15 +15,23 @@ static void print_rss(const char *stage) {
     char line[256];
     long rss_kb = -1;
     long hwm_kb = -1;
+    long anon_kb = -1;
+    long file_kb = -1;
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "VmRSS:", 6) == 0) {
             sscanf(line + 6, "%ld", &rss_kb);
         } else if (strncmp(line, "VmHWM:", 6) == 0) {
             sscanf(line + 6, "%ld", &hwm_kb);
+        } else if (strncmp(line, "RssAnon:", 8) == 0) {
+            sscanf(line + 8, "%ld", &anon_kb);
+        } else if (strncmp(line, "RssFile:", 8) == 0) {
+            sscanf(line + 8, "%ld", &file_kb);
         }
     }
     fclose(f);
-    printf("RSS_METRIC stage=%s rss_mb=%.1f hwm_mb=%.1f\n", stage, rss_kb / 1024.0, hwm_kb / 1024.0);
+
+    printf("RSS_METRIC stage=%s rss_mb=%.1f hwm_mb=%.1f anon_mb=%.1f file_mb=%.1f\n", stage,
+           rss_kb / 1024.0, hwm_kb / 1024.0, anon_kb / 1024.0, file_kb / 1024.0);
     fflush(stdout);
 }
 
@@ -35,15 +43,32 @@ static void check(VoicevoxResultCode code, const char *ctx) {
     }
 }
 
+static int write_wav_file(const char *path, const uint8_t *buf, uintptr_t len) {
+    FILE *wf = fopen(path, "wb");
+    if (!wf) {
+        perror("fopen wav");
+        return -1;
+    }
+    if (fwrite(buf, 1, len, wf) != len) {
+        perror("fwrite wav");
+        fclose(wf);
+        return -1;
+    }
+    fclose(wf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: %s <ort_so> <dict_dir> <vvm_path> <out_wav>\n", argv[0]);
+        fprintf(stderr, "usage: %s <ort_so> <dict_dir> <vvm_path> <out_wav> [out_long_wav]\n",
+                argv[0]);
         return 2;
     }
     const char *ort_path = argv[1];
     const char *dict_dir = argv[2];
     const char *vvm_path = argv[3];
     const char *out_wav = argv[4];
+    const char *out_long_wav = argc >= 6 ? argv[5] : NULL;
 
     VoicevoxLoadOnnxruntimeOptions ort_opts = voicevox_make_default_load_onnxruntime_options();
     ort_opts.filename = ort_path;
@@ -65,7 +90,9 @@ int main(int argc, char **argv) {
     check(voicevox_voice_model_file_open(vvm_path, &vvm), "voice_model_file_open");
     uint8_t model_id[16];
     voicevox_voice_model_file_id(vvm, &model_id);
-    check(voicevox_synthesizer_load_voice_model(synth, vvm, voicevox_make_default_load_voice_model_options()), "load_voice_model");
+    check(voicevox_synthesizer_load_voice_model(synth, vvm,
+                                                voicevox_make_default_load_voice_model_options()),
+          "load_voice_model");
     voicevox_voice_model_file_delete(vvm);
 
     print_rss("after_load_vvm");
@@ -81,13 +108,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ERROR: short wav too small\n");
         return 1;
     }
-    FILE *wf = fopen(out_wav, "wb");
-    if (!wf) {
-        perror("fopen out_wav");
+    if (write_wav_file(out_wav, wav_ptr, wav_len) != 0) {
         return 1;
     }
-    fwrite(wav_ptr, 1, wav_len, wf);
-    fclose(wf);
     voicevox_bytes_free(wav_ptr);
 
     print_rss("after_synth_short");
@@ -101,11 +124,19 @@ int main(int argc, char **argv) {
     check(voicevox_synthesizer_tts(synth, long_text, 3, tts_opts, &wav_len, &wav_ptr),
           "tts_long");
     printf("SYNTH_LONG wav_bytes=%zu\n", (size_t)wav_len);
+    if (wav_len <= 44) {
+        fprintf(stderr, "ERROR: long wav too small\n");
+        return 1;
+    }
+    if (out_long_wav && write_wav_file(out_long_wav, wav_ptr, wav_len) != 0) {
+        return 1;
+    }
     voicevox_bytes_free(wav_ptr);
 
     print_rss("after_synth_long");
 
     check(voicevox_synthesizer_unload_voice_model(synth, &model_id), "unload_voice_model");
+    print_rss("after_unload_immediate");
     sleep(2);
     print_rss("after_unload");
 

@@ -121,6 +121,7 @@ impl *const VoicevoxSynthesizer {
             .load_voice_model(model)
             .on_existing(on_existing)
             .perform()?;
+        purge_allocator_if_enabled();
         Ok(())
     }
 
@@ -129,6 +130,7 @@ impl *const VoicevoxSynthesizer {
         if self.body().metas().is_empty() {
             self.body().text_analyzer().purge_resources_on_empty();
         }
+        purge_allocator_if_enabled();
         Ok(())
     }
 
@@ -352,3 +354,62 @@ impl CApiObject for H {
         &BODIES
     }
 }
+
+#[cfg(target_os = "linux")]
+fn purge_allocator_if_enabled() {
+    if !voicevox_core::__internal::interop::should_purge_allocator() {
+        return;
+    }
+
+    type MallctlFn = unsafe extern "C" fn(
+        *const libc::c_char,
+        *mut libc::c_void,
+        *mut usize,
+        *mut libc::c_void,
+        usize,
+    ) -> libc::c_int;
+    type MallocTrimFn = unsafe extern "C" fn(usize) -> libc::c_int;
+
+    #[derive(Clone, Copy)]
+    enum PurgeBackend {
+        Jemalloc(MallctlFn),
+        Glibc(MallocTrimFn),
+        None,
+    }
+
+    static BACKEND: std::sync::OnceLock<PurgeBackend> = std::sync::OnceLock::new();
+    let backend = *BACKEND.get_or_init(|| unsafe {
+        let mallctl = libc::dlsym(libc::RTLD_DEFAULT, c"mallctl".as_ptr());
+        if !mallctl.is_null() {
+            return PurgeBackend::Jemalloc(std::mem::transmute::<*mut libc::c_void, MallctlFn>(
+                mallctl,
+            ));
+        }
+        let trim = libc::dlsym(libc::RTLD_DEFAULT, c"malloc_trim".as_ptr());
+        if !trim.is_null() {
+            return PurgeBackend::Glibc(std::mem::transmute::<*mut libc::c_void, MallocTrimFn>(
+                trim,
+            ));
+        }
+        PurgeBackend::None
+    });
+
+    match backend {
+        PurgeBackend::Jemalloc(mallctl) => unsafe {
+            let _ = mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        },
+        PurgeBackend::Glibc(malloc_trim) => unsafe {
+            let _ = malloc_trim(0);
+        },
+        PurgeBackend::None => {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn purge_allocator_if_enabled() {}

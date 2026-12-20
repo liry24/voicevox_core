@@ -23,3 +23,7 @@ pub use crate::{
 pub trait PeekIfEmpty {
     fn is_empty(&self) -> bool;
 }
+
+pub fn should_purge_allocator() -> bool {
+    crate::core::memory_config::MemoryConfig::get().should_purge_allocator()
+}

@@ -12,7 +12,7 @@ pub(crate) mod validate;
 
 pub(crate) use self::{
     acoustic_feature_extractor::PhonemeCode,
-    audio_file::{PcmOptions, WAV_PREFIX_LEN, s16le_wav_prefix, to_s16le_pcm},
+    audio_file::{PcmOptions, WAV_PREFIX_LEN, append_s16le_pcm, pcm_byte_len, s16le_wav_prefix, to_s16le_pcm, to_s16le_wav},
     ndarray::IteratorExt,
 };
 pub use self::{

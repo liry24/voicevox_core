@@ -68,7 +68,7 @@ use crate::{
             ValidatedAudioQuery, create_kana_from_unvalidated, initial_process, parse_kana,
             split_mora,
         },
-        to_s16le_pcm, wav_from_s16le,
+        append_s16le_pcm, pcm_byte_len, to_s16le_pcm, to_s16le_wav,
     },
     error::ErrorRepr,
     frame::{DEFAULT_SAMPLING_RATE, WAVE_SAMPLES_PER_FRAME},
@@ -752,11 +752,7 @@ trait AsInner {
                 .into_vec()
         };
 
-        Ok(wav_from_s16le(
-            &to_s16le_pcm(wave, frame_audio_query.pcm_options()),
-            frame_audio_query.output_sampling_rate.get().get(),
-            frame_audio_query.output_stereo,
-        ))
+        Ok(to_s16le_wav(wave, frame_audio_query.pcm_options()))
     }
 
     fn inferer<Ds: InferenceDomainCandidates>(
@@ -936,20 +932,58 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
         let DecoderFeature { f0, phoneme } =
             audio_query.decoder_feature(options.enable_interrogative_upspeak);
         let length = f0.len();
-        let wave = &self
-            .decode(
-                length,
-                PhonemeCode::num_phoneme(),
-                f0.into(),
-                phoneme.into_flattened().into(),
-                options.cancellable,
-            )
-            .await?;
-        Ok(wav_from_s16le(
-            &to_s16le_pcm(wave, audio_query.pcm_options()),
-            audio_query.output_sampling_rate.get().get(),
-            audio_query.output_stereo,
-        ))
+        let pcm_options = audio_query.pcm_options();
+        match self {
+            Self::Legacy(_) => {
+                let wave = self
+                    .decode(
+                        length,
+                        PhonemeCode::num_phoneme(),
+                        f0.into(),
+                        phoneme.into_flattened().into(),
+                        options.cancellable,
+                    )
+                    .await?;
+                Ok(to_s16le_wav(&wave, pcm_options))
+            }
+            Self::Modern(inferer) => {
+                let chunk_frames = crate::core::memory_config::MemoryConfig::get().decode_chunk_frames;
+                let ranges = compute_vocoder_chunk_ranges(length, Some(&f0), chunk_frames);
+                let intermediate = inferer
+                    .generate_full_intermediate(
+                        length,
+                        PhonemeCode::num_phoneme(),
+                        f0.into(),
+                        phoneme.into_flattened().into(),
+                    )
+                    .await?;
+
+                let total_pcm_bytes = pcm_byte_len(length * WAVE_SAMPLES_PER_FRAME, pcm_options);
+                let mut wav = Vec::with_capacity(WAV_PREFIX_LEN + total_pcm_bytes);
+                wav.extend_from_slice(&s16le_wav_prefix(
+                    total_pcm_bytes,
+                    pcm_options.sampling_rate(),
+                    pcm_options.is_stereo(),
+                ));
+
+                for range in ranges {
+                    let spec_view: ndarray::ArrayView2<'_, f32> =
+                        (&intermediate[range.start..range.end + 2 * MARGIN]).into();
+                    let output_with_margin =
+                        inferer.render_audio_segment(spec_view.to_owned()).await?;
+                    let output = trim_margin_from_wave(output_with_margin);
+                    append_s16le_pcm(
+                        &mut wav,
+                        output
+                            .as_slice()
+                            .expect("`trim_margin_from_wave` should just trim an array"),
+                        pcm_options,
+                    );
+                }
+                debug_assert_eq!(wav.len(), WAV_PREFIX_LEN + total_pcm_bytes);
+                Ok(wav)
+            }
+        }
     }
 
     /// モデル`predict_duration`を実行して、出力をチェックする。
@@ -1093,14 +1127,35 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                     .into_vec())
             }
             Self::Modern(inferer) => {
+                let chunk_frames =
+                    crate::core::memory_config::MemoryConfig::get().decode_chunk_frames;
+                let ranges = compute_vocoder_chunk_ranges(length, f0.as_slice(), chunk_frames);
                 let intermediate = inferer
                     .generate_full_intermediate(length, phoneme_size, f0, phoneme_vector)
-                    .await?
-                    .into_vec()
-                    .into();
-                let output_with_margin = inferer.render_audio_segment(intermediate).await?;
-                let output = trim_margin_from_wave(output_with_margin);
-                Ok(output.to_vec())
+                    .await?;
+                if ranges.len() <= 1 {
+                    let output_with_margin = inferer
+                        .render_audio_segment(intermediate.into_vec().into())
+                        .await?;
+                    let output = trim_margin_from_wave(output_with_margin);
+                    return Ok(output.to_vec());
+                }
+
+                let mut out = Vec::with_capacity(length * WAVE_SAMPLES_PER_FRAME);
+                for range in ranges {
+                    let spec_view: ndarray::ArrayView2<'_, f32> =
+                        (&intermediate[range.start..range.end + 2 * MARGIN]).into();
+                    let output_with_margin =
+                        inferer.render_audio_segment(spec_view.to_owned()).await?;
+                    let output = trim_margin_from_wave(output_with_margin);
+                    out.extend_from_slice(
+                        output
+                            .as_slice()
+                            .expect("`trim_margin_from_wave` should just trim an array"),
+                    );
+                }
+                debug_assert_eq!(out.len(), length * WAVE_SAMPLES_PER_FRAME);
+                Ok(out)
             }
         }
     }
@@ -1140,21 +1195,36 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
     /// `audio.style_id()`は使わない。
     async fn render(&self, audio: AudioFeatureSlice<'_>) -> crate::Result<Vec<u8>> {
         // TODO: 44.1kHzなどの対応
-        let spec = audio.segment_with_margin().to_owned();
-        let RenderAudioSegmentOutput {
-            wave: wave_with_margin,
-        } = self
-            .run(
-                |_| RenderAudioSegmentInput { spec },
-                A::DEFAULT_HEAVY_INFERENCE_CANCELLABLE, // TODO: 外部から指定可能にする
-            )
-            .await?;
-        let wave = trim_margin_from_wave(wave_with_margin);
-        Ok(to_s16le_pcm(
-            wave.as_slice()
-                .expect("`trim_margin_from_wave` should just trim an array"),
-            audio.pcm_options(),
-        ))
+        let chunk_frames = crate::core::memory_config::MemoryConfig::get().decode_chunk_frames;
+        let total_frames = audio.len();
+        let pcm_options = audio.pcm_options();
+        let ranges = compute_vocoder_chunk_ranges(total_frames, None, chunk_frames);
+        if ranges.len() <= 1 {
+            let spec = audio.segment_with_margin().to_owned();
+            let wave_with_margin = self.render_audio_segment(spec).await?;
+            let wave = trim_margin_from_wave(wave_with_margin);
+            return Ok(to_s16le_pcm(
+                wave.as_slice()
+                    .expect("`trim_margin_from_wave` should just trim an array"),
+                pcm_options,
+            ));
+        }
+
+        let total_pcm_bytes = pcm_byte_len(total_frames * WAVE_SAMPLES_PER_FRAME, pcm_options);
+        let mut out_pcm = Vec::with_capacity(total_pcm_bytes);
+        for range in ranges {
+            let spec = audio.slice(range).segment_with_margin().to_owned();
+            let wave_with_margin = self.render_audio_segment(spec).await?;
+            let wave = trim_margin_from_wave(wave_with_margin);
+            append_s16le_pcm(
+                &mut out_pcm,
+                wave.as_slice()
+                    .expect("`trim_margin_from_wave` should just trim an array"),
+                pcm_options,
+            );
+        }
+        debug_assert_eq!(out_pcm.len(), total_pcm_bytes);
+        Ok(out_pcm)
     }
 
     /// モデル`generate_full_intermediate`の実行と、その前後の処理を行う。
@@ -1247,6 +1317,63 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
             .await?;
         Ok(wave)
     }
+}
+
+/// Computes contiguous frame ranges `[start..end]` for bounded-memory vocoder execution.
+///
+/// When `f0` is provided, chunk boundaries prefer unvoiced/pause frames (`f0 == 0.0`) near the
+/// target chunk size so transitions fall inside silence or unvoiced consonants whenever available.
+fn compute_vocoder_chunk_ranges(
+    total_frames: usize,
+    f0: Option<&[f32]>,
+    max_chunk_frames: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if total_frames == 0 || max_chunk_frames == 0 || total_frames <= max_chunk_frames {
+        return vec![0..total_frames];
+    }
+
+    let tail_absorb = 2 * MARGIN;
+    let mut ranges = Vec::with_capacity(total_frames.div_ceil(max_chunk_frames));
+    let mut start = 0;
+
+    while start < total_frames {
+        let remaining = total_frames - start;
+        if remaining <= max_chunk_frames + tail_absorb {
+            ranges.push(start..total_frames);
+            break;
+        }
+
+        let hard_end = start + max_chunk_frames;
+        let min_end = start + (max_chunk_frames * 2 / 3).max(1);
+        let end = f0
+            .filter(|f| f.len() == total_frames)
+            .and_then(|f| find_unvoiced_split(f, min_end, hard_end))
+            .unwrap_or(hard_end);
+
+        ranges.push(start..end);
+        start = end;
+    }
+
+    ranges
+}
+
+fn find_unvoiced_split(f0: &[f32], min_end: usize, hard_end: usize) -> Option<usize> {
+    let mut idx = hard_end;
+    while idx >= min_end {
+        if f0[idx - 1] == 0.0 {
+            let run_end = idx;
+            let mut run_start = idx - 1;
+            while run_start > min_end && f0[run_start - 1] == 0.0 {
+                run_start -= 1;
+            }
+            if run_end - run_start >= 2 {
+                return Some(run_start + (run_end - run_start) / 2);
+            }
+            return Some(idx);
+        }
+        idx -= 1;
+    }
+    None
 }
 
 impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, SingingTeacherDomain> {
@@ -5410,5 +5537,27 @@ mod tests {
             assert_eq!(expected_count, wav_stream.size_hint().0 as i32);
         }
         assert_eq!(expected_count, 0);
+    }
+
+    #[test]
+    fn vocoder_chunk_ranges_cover_utterance_and_prefer_silence() {
+        assert_eq!(super::compute_vocoder_chunk_ranges(0, None, 250), vec![0..0]);
+        assert_eq!(super::compute_vocoder_chunk_ranges(195, None, 250), vec![0..195]);
+        assert_eq!(super::compute_vocoder_chunk_ranges(600, None, 0), vec![0..600]);
+        // Small remainder within 2 * MARGIN (28) is absorbed into the single chunk.
+        assert_eq!(super::compute_vocoder_chunk_ranges(270, None, 250), vec![0..270]);
+
+        let mut f0 = vec![120.0_f32; 600];
+        // Insert an unvoiced/pause window at 210..220 inside the [166..=250] search window.
+        for v in &mut f0[210..220] {
+            *v = 0.0;
+        }
+        let ranges = super::compute_vocoder_chunk_ranges(600, Some(&f0), 250);
+        assert_eq!(ranges.first().unwrap().start, 0);
+        assert_eq!(ranges.first().unwrap().end, 215);
+        assert_eq!(ranges.last().unwrap().end, 600);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
     }
 }

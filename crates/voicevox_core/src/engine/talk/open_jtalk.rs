@@ -58,7 +58,10 @@ impl Inner {
         })
     }
 
-    fn load_resources(dict_dir: &Utf8Path, user_dict_words: Option<&str>) -> crate::Result<Resources> {
+    fn load_resources(
+        dict_dir: &Utf8Path,
+        user_dict_words: Option<&str>,
+    ) -> crate::Result<Resources> {
         let mut resources = Resources {
             mecab: ManagedResource::initialize(),
             njd: ManagedResource::initialize(),
@@ -503,14 +506,20 @@ mod tests {
             .unwrap();
         assert!(!open_jtalk.0.0.is_loaded());
 
-        let first = open_jtalk.0.extract_fullcontext("こんにちは、ヒホです。").unwrap();
+        let first = open_jtalk
+            .0
+            .extract_fullcontext("こんにちは、ヒホです。")
+            .unwrap();
         assert!(open_jtalk.0.0.is_loaded());
         assert_eq!(first, testdata_hello_hiho());
 
         open_jtalk.0.purge_resources_on_empty();
         assert!(!open_jtalk.0.0.is_loaded());
 
-        let reloaded = open_jtalk.0.extract_fullcontext("こんにちは、ヒホです。").unwrap();
+        let reloaded = open_jtalk
+            .0
+            .extract_fullcontext("こんにちは、ヒホです。")
+            .unwrap();
         assert!(open_jtalk.0.0.is_loaded());
         assert_eq!(reloaded, testdata_hello_hiho());
     }

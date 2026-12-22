@@ -15,7 +15,7 @@ use std::{
     ffi::CStr,
     fmt::{Debug, Display},
     mem,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     vec,
 };
 
@@ -192,10 +192,13 @@ fn setup(
     let mem_cfg = MemoryConfig::get();
     let mut env_builder = ort::init().with_name(env!("CARGO_PKG_NAME"));
     if mem_cfg.global_threads > 0 {
-        let tp = GlobalThreadPoolOptions::default()
+        let mut tp = GlobalThreadPoolOptions::default()
             .with_intra_threads(usize::from(mem_cfg.global_threads))?
             .with_inter_threads(1)?
             .with_spin_control(false)?;
+        if mem_cfg.should_flush_to_zero() {
+            tp = tp.with_flush_to_zero()?;
+        }
         env_builder = env_builder.with_global_thread_pool(tp);
     }
     let configured = env_builder.commit();
@@ -265,7 +268,7 @@ fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
         c"initial_chunk_size_bytes".as_ptr(),
         c"arena_extend_strategy".as_ptr(),
     ];
-    let values = [8 * 1024 * 1024usize, 1usize]; // 8 MiB initial chunk, kSameAsRequested
+    let values = [0usize, 1usize]; // on-demand initial chunk, kSameAsRequested
     let mut arena_cfg = ptr::null_mut();
     // SAFETY: `keys` and `values` have matching length `2`.
     check_status(unsafe {
@@ -404,6 +407,11 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
 
         match options.device {
             DeviceSpec::Cpu => {
+                if mem_cfg.should_flush_to_zero() {
+                    builder = builder
+                        .with_flush_to_zero()
+                        .map_err(ort::Error::<()>::from)?;
+                }
                 if mem_cfg.ort_arena != OrtArenaMode::Default || mem_cfg.global_threads > 0 {
                     builder = builder
                         .with_parallel_execution(false)
@@ -416,7 +424,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                 match mem_cfg.ort_arena {
                     OrtArenaMode::Disabled => {
                         builder = builder
-                            .with_memory_pattern(false)
+                            .with_memory_pattern(mem_cfg.ort_mem_pattern)
                             .map_err(ort::Error::<()>::from)?
                             .with_device_allocated_initializers()
                             .map_err(ort::Error::<()>::from)?;
@@ -426,7 +434,9 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                     }
                     OrtArenaMode::Shared => {
                         builder = builder
-                            .with_memory_pattern(false)
+                            .with_memory_pattern(mem_cfg.ort_mem_pattern)
+                            .map_err(ort::Error::<()>::from)?
+                            .with_device_allocated_initializers()
                             .map_err(ort::Error::<()>::from)?
                             .with_env_allocators()
                             .map_err(ort::Error::<()>::from)?;
@@ -595,8 +605,8 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
     ) -> anyhow::Result<Vec<OutputTensor>> {
         let mut sess = sess.lock_blocking();
-        if let Some(run_options) = build_shrink_run_options()? {
-            extract_outputs(&sess.run_with_options(inputs, &run_options)?)
+        if let Some(run_options) = shared_shrink_run_options()? {
+            extract_outputs(&sess.run_with_options(inputs, run_options)?)
         } else {
             extract_outputs(&sess.run(inputs)?)
         }
@@ -607,13 +617,15 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         cancellable: bool,
     ) -> anyhow::Result<Vec<OutputTensor>> {
         if cancellable {
-            let run_options = build_shrink_run_options()?.unwrap_or(RunOptions::new()?);
+            // `run_async` sets the termination flag on `RunOptions` if the future is dropped,
+            // so cancellable runs always use an isolated per-invocation `RunOptions`.
+            let run_options = build_fresh_cancellable_run_options()?;
             extract_outputs(&sess.lock().await.run_async(inputs, &run_options)?.await?)
         } else {
             ::blocking::unblock(move || {
                 let mut sess = sess.lock_blocking();
-                if let Some(run_options) = build_shrink_run_options()? {
-                    extract_outputs(&sess.run_with_options(inputs, &run_options)?)
+                if let Some(run_options) = shared_shrink_run_options()? {
+                    extract_outputs(&sess.run_with_options(inputs, run_options)?)
                 } else {
                     extract_outputs(&sess.run(inputs)?)
                 }
@@ -623,15 +635,30 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
     }
 }
 
-fn build_shrink_run_options() -> anyhow::Result<Option<RunOptions>> {
+fn shared_shrink_run_options() -> anyhow::Result<Option<&'static RunOptions>> {
+    static CACHED_SHRINK_RUN_OPTIONS: OnceLock<RunOptions> = OnceLock::new();
+
     let mem_cfg = MemoryConfig::get();
     if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
+        if let Some(run_options) = CACHED_SHRINK_RUN_OPTIONS.get() {
+            return Ok(Some(run_options));
+        }
         let mut run_options = RunOptions::new()?;
         run_options.add_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")?;
-        Ok(Some(run_options))
+        let _ = CACHED_SHRINK_RUN_OPTIONS.set(run_options);
+        Ok(CACHED_SHRINK_RUN_OPTIONS.get())
     } else {
         Ok(None)
     }
+}
+
+fn build_fresh_cancellable_run_options() -> anyhow::Result<RunOptions> {
+    let mem_cfg = MemoryConfig::get();
+    let mut run_options = RunOptions::new()?;
+    if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
+        run_options.add_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")?;
+    }
+    Ok(run_options)
 }
 
 pub(crate) struct OnnxruntimeRunContext {

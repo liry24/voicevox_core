@@ -166,7 +166,9 @@ pub fn wav_from_s16le(pcm: &[u8], sampling_rate: u32, is_stereo: bool) -> Vec<u8
 mod tests {
     use crate::SamplingRate;
 
-    use super::{PcmOptions, append_s16le_pcm, pcm_byte_len, to_s16le_pcm, to_s16le_wav, wav_from_s16le};
+    use super::{
+        PcmOptions, append_s16le_pcm, pcm_byte_len, to_s16le_pcm, to_s16le_wav, wav_from_s16le,
+    };
 
     #[test]
     fn single_pass_wav_matches_two_step_encoding() {

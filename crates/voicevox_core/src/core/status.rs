@@ -4,9 +4,9 @@ use std::{
     marker::PhantomData,
 };
 
-use duplicate::duplicate_item;
 #[cfg(test)]
 use duplicate::duplicate;
+use duplicate::duplicate_item;
 use educe::Educe;
 use enum_map::EnumMap;
 use indexmap::IndexMap;
@@ -726,7 +726,9 @@ mod tests {
 
         status.insert_model(h1, dummy_contents(), Error).unwrap();
 
-        let err = status.insert_model(h1, dummy_contents(), Error).unwrap_err();
+        let err = status
+            .insert_model(h1, dummy_contents(), Error)
+            .unwrap_err();
         assert_eq!(crate::ErrorKind::ModelAlreadyLoaded, err.kind());
         status.insert_model(h2, dummy_contents(), Reload).unwrap();
         status.insert_model(h1, dummy_contents(), Skip).unwrap();
@@ -819,7 +821,9 @@ mod tests {
         InferenceDomainMap {
             talk: Some((
                 Default::default(),
-                EnumMap::from_fn(|op: TalkOperation| ModelBytes::Onnx(vec![op.into_usize() as u8])),
+                EnumMap::from_fn(|op: TalkOperation| {
+                    ModelBytes::Onnx(vec![op.into_usize() as u8].into())
+                }),
             )),
             streaming_talk: None,
             singing_teacher: None,

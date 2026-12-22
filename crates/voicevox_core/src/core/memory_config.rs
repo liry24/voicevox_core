@@ -13,11 +13,11 @@ static RESOLVED_CONFIG: OnceLock<MemoryConfig> = OnceLock::new();
 /// CPU execution provider arena allocation strategy for ONNX Runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrtArenaMode {
-    /// Disable the per-session CPU memory arena and memory pattern optimization,
-    /// delegating allocations directly to the process allocator (e.g., jemalloc).
+    /// Disable the per-session CPU memory arena, delegating allocations directly
+    /// to the process allocator (e.g., jemalloc).
     Disabled,
     /// Register a single shared CPU arena allocator on the ORT Environment
-    /// (with an 8 MiB initial chunk) and opt sessions into `session.use_env_allocators`.
+    /// and opt sessions into `session.use_env_allocators`.
     Shared,
     /// Upstream default: per-session CPU arena and memory pattern enabled.
     Default,
@@ -35,6 +35,7 @@ pub(crate) struct MemoryConfig {
     pub(crate) decode_chunk_frames: usize,
     pub(crate) ort_disable_prepacking: bool,
     pub(crate) purge_allocator: bool,
+    pub(crate) mmap_vvm: bool,
 }
 
 impl Default for MemoryConfig {
@@ -49,6 +50,7 @@ impl Default for MemoryConfig {
             decode_chunk_frames: DEFAULT_DECODE_CHUNK_FRAMES,
             ort_disable_prepacking: false,
             purge_allocator: true,
+            mmap_vvm: true,
         }
     }
 }
@@ -111,6 +113,10 @@ impl MemoryConfig {
                 .as_deref()
                 .and_then(parse_bool)
                 .unwrap_or(defaults.purge_allocator),
+            mmap_vvm: lookup("VV_CORE_MMAP_VVM")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.mmap_vvm),
         }
     }
 }
@@ -151,6 +157,7 @@ mod tests {
         assert!(!cfg.ort_disable_prepacking);
         assert!(cfg.purge_allocator);
         assert!(cfg.should_purge_allocator());
+        assert!(cfg.mmap_vvm);
     }
 
     #[test]
@@ -165,6 +172,7 @@ mod tests {
             ("VV_CORE_DECODE_CHUNK_FRAMES", "128"),
             ("VV_CORE_ORT_DISABLE_PREPACKING", "1"),
             ("VV_CORE_PURGE_ALLOCATOR", "false"),
+            ("VV_CORE_MMAP_VVM", "false"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.ort_arena, OrtArenaMode::Shared);
@@ -177,6 +185,7 @@ mod tests {
         assert!(cfg.ort_disable_prepacking);
         assert!(!cfg.purge_allocator);
         assert!(!cfg.should_purge_allocator());
+        assert!(!cfg.mmap_vvm);
 
         let zero_chunk = HashMap::from([
             ("VV_CORE_ORT_ARENA", "default"),
@@ -195,6 +204,7 @@ mod tests {
             ("VV_CORE_DECODE_CHUNK_FRAMES", "-5"),
             ("VV_CORE_ORT_DISABLE_PREPACKING", "dunno"),
             ("VV_CORE_PURGE_ALLOCATOR", "dunno"),
+            ("VV_CORE_MMAP_VVM", "dunno"),
         ]);
         let fallback = MemoryConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_owned()));
         assert_eq!(fallback, MemoryConfig::default());

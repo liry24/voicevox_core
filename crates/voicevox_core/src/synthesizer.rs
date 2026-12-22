@@ -713,7 +713,7 @@ trait AsInner {
         &self,
         frame_audio_query: &FrameAudioQuery,
         style_id: StyleId,
-        options: &SynthesisOptions<Self::Async>,
+        options: &FrameSynthesisOptions<Self::Async>,
     ) -> crate::Result<Vec<u8>> {
         frame_audio_query.validate();
 
@@ -969,8 +969,9 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                 for range in ranges {
                     let spec_view: ndarray::ArrayView2<'_, f32> =
                         (&intermediate[range.start..range.end + 2 * MARGIN]).into();
-                    let output_with_margin =
-                        inferer.render_audio_segment(spec_view.to_owned()).await?;
+                    let output_with_margin = inferer
+                        .render_audio_segment(spec_view.to_owned(), options.cancellable)
+                        .await?;
                     let output = trim_margin_from_wave(output_with_margin);
                     append_s16le_pcm(
                         &mut wav,
@@ -1135,7 +1136,7 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                     .await?;
                 if ranges.len() <= 1 {
                     let output_with_margin = inferer
-                        .render_audio_segment(intermediate.into_vec().into())
+                        .render_audio_segment(intermediate.into_vec().into(), cancellable)
                         .await?;
                     let output = trim_margin_from_wave(output_with_margin);
                     return Ok(output.to_vec());
@@ -1145,8 +1146,9 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                 for range in ranges {
                     let spec_view: ndarray::ArrayView2<'_, f32> =
                         (&intermediate[range.start..range.end + 2 * MARGIN]).into();
-                    let output_with_margin =
-                        inferer.render_audio_segment(spec_view.to_owned()).await?;
+                    let output_with_margin = inferer
+                        .render_audio_segment(spec_view.to_owned(), cancellable)
+                        .await?;
                     let output = trim_margin_from_wave(output_with_margin);
                     out.extend_from_slice(
                         output
@@ -1201,7 +1203,9 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
         let ranges = compute_vocoder_chunk_ranges(total_frames, None, chunk_frames);
         if ranges.len() <= 1 {
             let spec = audio.segment_with_margin().to_owned();
-            let wave_with_margin = self.render_audio_segment(spec).await?;
+            let wave_with_margin = self
+                .render_audio_segment(spec, A::DEFAULT_HEAVY_INFERENCE_CANCELLABLE)
+                .await?;
             let wave = trim_margin_from_wave(wave_with_margin);
             return Ok(to_s16le_pcm(
                 wave.as_slice()
@@ -1214,7 +1218,9 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
         let mut out_pcm = Vec::with_capacity(total_pcm_bytes);
         for range in ranges {
             let spec = audio.slice(range).segment_with_margin().to_owned();
-            let wave_with_margin = self.render_audio_segment(spec).await?;
+            let wave_with_margin = self
+                .render_audio_segment(spec, A::DEFAULT_HEAVY_INFERENCE_CANCELLABLE)
+                .await?;
             let wave = trim_margin_from_wave(wave_with_margin);
             append_s16le_pcm(
                 &mut out_pcm,
@@ -1308,12 +1314,13 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
     }
 
     /// モデル`render_audio_segment`を実行する。
-    async fn render_audio_segment(&self, spec: Array2<f32>) -> crate::Result<Array1<f32>> {
+    async fn render_audio_segment(
+        &self,
+        spec: Array2<f32>,
+        cancellable: A::Cancellable,
+    ) -> crate::Result<Array1<f32>> {
         let RenderAudioSegmentOutput { wave } = self
-            .run(
-                |_| RenderAudioSegmentInput { spec },
-                A::DEFAULT_HEAVY_INFERENCE_CANCELLABLE, // TODO: 外部から指定可能にする
-            )
+            .run(|_| RenderAudioSegmentInput { spec }, cancellable)
             .await?;
         Ok(wave)
     }
@@ -2800,7 +2807,7 @@ pub(crate) mod blocking {
         ) -> crate::Result<Array1<f32>> {
             self.0
                 .inferer::<StreamingTalkDomain>(style_id)?
-                .render_audio_segment(spec)
+                .render_audio_segment(spec, ())
                 .block_on()
         }
 
@@ -4323,7 +4330,7 @@ pub(crate) mod nonblocking {
         /// 実行する。
         pub async fn perform(self) -> crate::Result<Vec<u8>> {
             self.synthesizer
-                .frame_synthesis(self.frame_audio_query, self.style_id, &Default::default())
+                .frame_synthesis(self.frame_audio_query, self.style_id, &self.options)
                 .await
         }
     }

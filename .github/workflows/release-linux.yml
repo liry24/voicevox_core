@@ -5,11 +5,11 @@ on:
     branches:
       - main
       - "feat/*"
+      - "fix/*"
+      - "perf/*"
     tags:
       - "v*"
   pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -42,6 +42,7 @@ jobs:
           cargo test -p voicevox_core --lib --features load-onnxruntime core::voice_model::tests::
           cargo test -p voicevox_core --lib --features load-onnxruntime engine::audio_file::tests::
           cargo test -p voicevox_core --lib --features load-onnxruntime vocoder_chunk_ranges_cover_utterance_and_prefer_silence
+          cargo test -p voicevox_core --lib --features load-onnxruntime trim_padded_spectrogram_in_place_reuses_buffer
 
       - name: Build libvoicevox_core.so (c-api profile)
         env:
@@ -110,7 +111,7 @@ jobs:
             LD_LIBRARY_PATH="${STAGE}/lib" \
             LD_PRELOAD="${JEMALLOC}" \
             env \
-            MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
+            MALLOC_CONF="background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2" \
             "$@" \
             /tmp/vvtest/smoke_rss "${ORT_SO}" "${DICT_DIR}" "${VVM}" \
               "/tmp/vvtest/${label}.wav" "/tmp/vvtest/${label}_long.wav"
@@ -125,7 +126,10 @@ jobs:
             VV_CORE_PURGE_JTALK_ON_EMPTY=false \
             VV_CORE_DECODE_CHUNK_FRAMES=0 \
             VV_CORE_ORT_DISABLE_PREPACKING=false \
-            VV_CORE_PURGE_ALLOCATOR=false
+            VV_CORE_PURGE_ALLOCATOR=false \
+            VV_CORE_MMAP_VVM=false \
+            VV_CORE_ORT_MEM_PATTERN=true \
+            VV_CORE_ORT_FLUSH_TO_ZERO=false
 
           run_case "fork_disabled" \
             VV_CORE_ORT_ARENA=disabled \
@@ -136,7 +140,10 @@ jobs:
             VV_CORE_PURGE_JTALK_ON_EMPTY=true \
             VV_CORE_DECODE_CHUNK_FRAMES=250 \
             VV_CORE_ORT_DISABLE_PREPACKING=false \
-            VV_CORE_PURGE_ALLOCATOR=true
+            VV_CORE_PURGE_ALLOCATOR=true \
+            VV_CORE_MMAP_VVM=true \
+            VV_CORE_ORT_MEM_PATTERN=true \
+            VV_CORE_ORT_FLUSH_TO_ZERO=true
 
           run_case "fork_disabled_no_prepack" \
             VV_CORE_ORT_ARENA=disabled \
@@ -147,7 +154,10 @@ jobs:
             VV_CORE_PURGE_JTALK_ON_EMPTY=true \
             VV_CORE_DECODE_CHUNK_FRAMES=250 \
             VV_CORE_ORT_DISABLE_PREPACKING=true \
-            VV_CORE_PURGE_ALLOCATOR=true
+            VV_CORE_PURGE_ALLOCATOR=true \
+            VV_CORE_MMAP_VVM=true \
+            VV_CORE_ORT_MEM_PATTERN=true \
+            VV_CORE_ORT_FLUSH_TO_ZERO=true
 
           run_case "fork_shared" \
             VV_CORE_ORT_ARENA=shared \
@@ -158,7 +168,10 @@ jobs:
             VV_CORE_PURGE_JTALK_ON_EMPTY=true \
             VV_CORE_DECODE_CHUNK_FRAMES=250 \
             VV_CORE_ORT_DISABLE_PREPACKING=false \
-            VV_CORE_PURGE_ALLOCATOR=true
+            VV_CORE_PURGE_ALLOCATOR=true \
+            VV_CORE_MMAP_VVM=true \
+            VV_CORE_ORT_MEM_PATTERN=true \
+            VV_CORE_ORT_FLUSH_TO_ZERO=true
 
           python3 - << 'PY'
           import struct, wave

@@ -36,6 +36,8 @@ pub(crate) struct MemoryConfig {
     pub(crate) ort_disable_prepacking: bool,
     pub(crate) purge_allocator: bool,
     pub(crate) mmap_vvm: bool,
+    pub(crate) ort_mem_pattern: bool,
+    pub(crate) ort_flush_to_zero: bool,
 }
 
 impl Default for MemoryConfig {
@@ -51,6 +53,8 @@ impl Default for MemoryConfig {
             ort_disable_prepacking: false,
             purge_allocator: true,
             mmap_vvm: true,
+            ort_mem_pattern: true,
+            ort_flush_to_zero: true,
         }
     }
 }
@@ -69,6 +73,11 @@ impl MemoryConfig {
     /// Returns whether allocator dirty pages should be purged on model load/unload transitions.
     pub(crate) const fn should_purge_allocator(&self) -> bool {
         self.purge_allocator && !matches!(self.ort_arena, OrtArenaMode::Default)
+    }
+
+    /// Returns whether x86/ARM denormal flush-to-zero should be enabled on ORT CPU threads.
+    pub(crate) const fn should_flush_to_zero(&self) -> bool {
+        self.ort_flush_to_zero && !matches!(self.ort_arena, OrtArenaMode::Default)
     }
 
     fn from_lookup<F>(lookup: F) -> Self
@@ -117,6 +126,14 @@ impl MemoryConfig {
                 .as_deref()
                 .and_then(parse_bool)
                 .unwrap_or(defaults.mmap_vvm),
+            ort_mem_pattern: lookup("VV_CORE_ORT_MEM_PATTERN")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.ort_mem_pattern),
+            ort_flush_to_zero: lookup("VV_CORE_ORT_FLUSH_TO_ZERO")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.ort_flush_to_zero),
         }
     }
 }
@@ -158,6 +175,9 @@ mod tests {
         assert!(cfg.purge_allocator);
         assert!(cfg.should_purge_allocator());
         assert!(cfg.mmap_vvm);
+        assert!(cfg.ort_mem_pattern);
+        assert!(cfg.ort_flush_to_zero);
+        assert!(cfg.should_flush_to_zero());
     }
 
     #[test]
@@ -173,6 +193,8 @@ mod tests {
             ("VV_CORE_ORT_DISABLE_PREPACKING", "1"),
             ("VV_CORE_PURGE_ALLOCATOR", "false"),
             ("VV_CORE_MMAP_VVM", "false"),
+            ("VV_CORE_ORT_MEM_PATTERN", "false"),
+            ("VV_CORE_ORT_FLUSH_TO_ZERO", "0"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.ort_arena, OrtArenaMode::Shared);
@@ -186,16 +208,21 @@ mod tests {
         assert!(!cfg.purge_allocator);
         assert!(!cfg.should_purge_allocator());
         assert!(!cfg.mmap_vvm);
+        assert!(!cfg.ort_mem_pattern);
+        assert!(!cfg.ort_flush_to_zero);
+        assert!(!cfg.should_flush_to_zero());
 
         let zero_chunk = HashMap::from([
             ("VV_CORE_ORT_ARENA", "default"),
             ("VV_CORE_DECODE_CHUNK_FRAMES", "0"),
             ("VV_CORE_PURGE_ALLOCATOR", "true"),
+            ("VV_CORE_ORT_FLUSH_TO_ZERO", "true"),
         ]);
         let upstream_like =
             MemoryConfig::from_lookup(|k| zero_chunk.get(k).map(|v| (*v).to_owned()));
         assert_eq!(upstream_like.decode_chunk_frames, 0);
         assert!(!upstream_like.should_purge_allocator());
+        assert!(!upstream_like.should_flush_to_zero());
 
         let invalid = HashMap::from([
             ("VV_CORE_ORT_ARENA", "bogus"),
@@ -205,6 +232,8 @@ mod tests {
             ("VV_CORE_ORT_DISABLE_PREPACKING", "dunno"),
             ("VV_CORE_PURGE_ALLOCATOR", "dunno"),
             ("VV_CORE_MMAP_VVM", "dunno"),
+            ("VV_CORE_ORT_MEM_PATTERN", "dunno"),
+            ("VV_CORE_ORT_FLUSH_TO_ZERO", "dunno"),
         ]);
         let fallback = MemoryConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_owned()));
         assert_eq!(fallback, MemoryConfig::default());

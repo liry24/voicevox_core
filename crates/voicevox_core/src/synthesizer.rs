@@ -54,9 +54,9 @@ use crate::{
     },
     dim::AUDIO_FEATURE_BINS,
     engine::{
-        IteratorExt as _, PhonemeCode, WAV_PREFIX_LEN,
+        IteratorExt as _, PhonemeCode, WAV_PREFIX_LEN, append_s16le_pcm,
         audio_length::AudioSegmentation,
-        s16le_wav_prefix,
+        pcm_byte_len, s16le_wav_prefix,
         song::{
             self,
             interpret::{ConsonantLengthsFeature, PhonemeFeature, SfDecoderFeature},
@@ -68,7 +68,7 @@ use crate::{
             ValidatedAudioQuery, create_kana_from_unvalidated, initial_process, parse_kana,
             split_mora,
         },
-        append_s16le_pcm, pcm_byte_len, to_s16le_pcm, to_s16le_wav,
+        to_s16le_pcm, to_s16le_wav,
     },
     error::ErrorRepr,
     frame::{DEFAULT_SAMPLING_RATE, WAVE_SAMPLES_PER_FRAME},
@@ -947,7 +947,8 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                 Ok(to_s16le_wav(&wave, pcm_options))
             }
             Self::Modern(inferer) => {
-                let chunk_frames = crate::core::memory_config::MemoryConfig::get().decode_chunk_frames;
+                let chunk_frames =
+                    crate::core::memory_config::MemoryConfig::get().decode_chunk_frames;
                 let ranges = compute_vocoder_chunk_ranges(length, Some(&f0), chunk_frames);
                 let intermediate = inferer
                     .generate_full_intermediate(
@@ -965,6 +966,22 @@ impl<A: infer::AsyncExt, R: InferenceRuntime>
                     pcm_options.sampling_rate(),
                     pcm_options.is_stereo(),
                 ));
+
+                if ranges.len() <= 1 {
+                    let output_with_margin = inferer
+                        .render_audio_segment(intermediate.into_vec().into(), options.cancellable)
+                        .await?;
+                    let output = trim_margin_from_wave(output_with_margin);
+                    append_s16le_pcm(
+                        &mut wav,
+                        output
+                            .as_slice()
+                            .expect("`trim_margin_from_wave` should just trim an array"),
+                        pcm_options,
+                    );
+                    debug_assert_eq!(wav.len(), WAV_PREFIX_LEN + total_pcm_bytes);
+                    return Ok(wav);
+                }
 
                 for range in ranges {
                     let spec_view: ndarray::ArrayView2<'_, f32> =
@@ -1292,14 +1309,6 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
             .into());
         }
 
-        let (spec_with_padding, &[]) = spec_with_padding
-            .as_slice()
-            .expect("`ort` is not considered to output non standard ndarrays")
-            .as_chunks()
-        else {
-            unreachable!("we've checked `ncols`");
-        };
-
         // マージンがデータからはみ出さないことを保証
         // cf. https://github.com/VOICEVOX/voicevox_core/pull/854#discussion_r1803691291
         if MARGIN > PADDING_FRAME_LENGTH {
@@ -1307,10 +1316,11 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
                 "Validation error: Too short padding for input, please report this issue on GitHub."
             );
         }
-        // マージン分を両端に残して音声特徴量を返す
-        Ok((&spec_with_padding[PADDING_FRAME_LENGTH - MARGIN
-            ..spec_with_padding.len() - PADDING_FRAME_LENGTH + MARGIN])
-            .into())
+        // マージン分を両端に残して音声特徴量を返す（既存バッファをin-place再利用）
+        Ok(trim_padded_spectrogram_in_place(
+            spec_with_padding,
+            PADDING_FRAME_LENGTH - MARGIN,
+        ))
     }
 
     /// モデル`render_audio_segment`を実行する。
@@ -1324,6 +1334,55 @@ impl<A: infer::AsyncExt, R: InferenceRuntime> Inferer<A, R, StreamingTalkDomain>
             .await?;
         Ok(wave)
     }
+}
+
+/// Trims `trim_frames` from both ends of a standard-layout `[frames, AUDIO_FEATURE_BINS]`
+/// spectrogram in-place without allocating a second spectrogram buffer.
+fn trim_padded_spectrogram_in_place(
+    spec_with_padding: Array2<f32>,
+    trim_frames: usize,
+) -> Box<[[f32; AUDIO_FEATURE_BINS]]> {
+    const {
+        assert!(
+            std::mem::align_of::<[f32; AUDIO_FEATURE_BINS]>() == std::mem::align_of::<f32>()
+                && std::mem::size_of::<[f32; AUDIO_FEATURE_BINS]>()
+                    == AUDIO_FEATURE_BINS * std::mem::size_of::<f32>()
+        );
+    }
+
+    let total_frames = spec_with_padding.nrows();
+    assert_eq!(spec_with_padding.ncols(), AUDIO_FEATURE_BINS);
+    assert!(total_frames >= 2 * trim_frames);
+    let kept_frames = total_frames - 2 * trim_frames;
+
+    if spec_with_padding.is_standard_layout() {
+        let (mut raw, offset) = spec_with_padding.into_raw_vec_and_offset();
+        let start = offset.unwrap_or(0) + trim_frames * AUDIO_FEATURE_BINS;
+        let kept_elems = kept_frames * AUDIO_FEATURE_BINS;
+        if start > 0 {
+            raw.copy_within(start..start + kept_elems, 0);
+        }
+        raw.truncate(kept_elems);
+        let boxed_floats: Box<[f32]> = raw.into_boxed_slice();
+        let raw_ptr = Box::into_raw(boxed_floats).cast::<f32>();
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(
+            raw_ptr.cast::<[f32; AUDIO_FEATURE_BINS]>(),
+            kept_frames,
+        );
+        // SAFETY: `boxed_floats` has exact length and capacity `kept_frames * AUDIO_FEATURE_BINS`
+        // with identical size and alignment to `[[f32; AUDIO_FEATURE_BINS]; kept_frames]`.
+        return unsafe { Box::from_raw(slice_ptr) };
+    }
+
+    let standard = spec_with_padding.as_standard_layout();
+    let (chunks, &[]) = standard
+        .as_slice()
+        .expect("`as_standard_layout` guarantees contiguous slice")
+        .as_chunks()
+    else {
+        unreachable!("checked `ncols == AUDIO_FEATURE_BINS`");
+    };
+    (&chunks[trim_frames..chunks.len() - trim_frames]).into()
 }
 
 /// Computes contiguous frame ranges `[start..end]` for bounded-memory vocoder execution.
@@ -5548,11 +5607,23 @@ mod tests {
 
     #[test]
     fn vocoder_chunk_ranges_cover_utterance_and_prefer_silence() {
-        assert_eq!(super::compute_vocoder_chunk_ranges(0, None, 250), vec![0..0]);
-        assert_eq!(super::compute_vocoder_chunk_ranges(195, None, 250), vec![0..195]);
-        assert_eq!(super::compute_vocoder_chunk_ranges(600, None, 0), vec![0..600]);
+        assert_eq!(
+            super::compute_vocoder_chunk_ranges(0, None, 250),
+            vec![0..0]
+        );
+        assert_eq!(
+            super::compute_vocoder_chunk_ranges(195, None, 250),
+            vec![0..195]
+        );
+        assert_eq!(
+            super::compute_vocoder_chunk_ranges(600, None, 0),
+            vec![0..600]
+        );
         // Small remainder within 2 * MARGIN (28) is absorbed into the single chunk.
-        assert_eq!(super::compute_vocoder_chunk_ranges(270, None, 250), vec![0..270]);
+        assert_eq!(
+            super::compute_vocoder_chunk_ranges(270, None, 250),
+            vec![0..270]
+        );
 
         let mut f0 = vec![120.0_f32; 600];
         // Insert an unvoiced/pause window at 210..220 inside the [166..=250] search window.
@@ -5566,5 +5637,28 @@ mod tests {
         for pair in ranges.windows(2) {
             assert_eq!(pair[0].end, pair[1].start);
         }
+    }
+
+    #[test]
+    fn trim_padded_spectrogram_in_place_reuses_buffer() {
+        let total_frames = 64usize;
+        let trim = 17usize;
+        let data: Vec<f32> = (0..total_frames * super::AUDIO_FEATURE_BINS)
+            .map(|i| i as f32 * 0.25)
+            .collect();
+        let arr = ndarray::Array2::from_shape_vec(
+            (total_frames, super::AUDIO_FEATURE_BINS),
+            data.clone(),
+        )
+        .unwrap();
+
+        let (chunks, &[]) = data.as_chunks::<{ super::AUDIO_FEATURE_BINS }>() else {
+            unreachable!()
+        };
+        let expected: Box<[[f32; super::AUDIO_FEATURE_BINS]]> =
+            (&chunks[trim..chunks.len() - trim]).into();
+
+        let actual = super::trim_padded_spectrogram_in_place(arr, trim);
+        assert_eq!(actual, expected);
     }
 }

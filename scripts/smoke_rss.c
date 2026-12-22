@@ -1,10 +1,20 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "voicevox_core.h"
+
+static double now_ms(clockid_t clk) {
+    struct timespec ts;
+    clock_gettime(clk, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 
 static void print_rss(const char *stage) {
     FILE *f = fopen("/proc/self/status", "r");
@@ -86,6 +96,8 @@ int main(int argc, char **argv) {
 
     print_rss("after_init");
 
+    double w0 = now_ms(CLOCK_MONOTONIC);
+    double c0 = now_ms(CLOCK_PROCESS_CPUTIME_ID);
     VoicevoxVoiceModelFile *vvm = NULL;
     check(voicevox_voice_model_file_open(vvm_path, &vvm), "voice_model_file_open");
     uint8_t model_id[16];
@@ -94,6 +106,8 @@ int main(int argc, char **argv) {
                                                 voicevox_make_default_load_voice_model_options()),
           "load_voice_model");
     voicevox_voice_model_file_delete(vvm);
+    printf("PERF_METRIC stage=load_vvm wall_ms=%.1f cpu_ms=%.1f\n",
+           now_ms(CLOCK_MONOTONIC) - w0, now_ms(CLOCK_PROCESS_CPUTIME_ID) - c0);
 
     print_rss("after_load_vvm");
 
@@ -101,9 +115,12 @@ int main(int argc, char **argv) {
     uintptr_t wav_len = 0;
     uint8_t *wav_ptr = NULL;
     const char *short_text = "こんにちは、テストです。";
+    w0 = now_ms(CLOCK_MONOTONIC);
+    c0 = now_ms(CLOCK_PROCESS_CPUTIME_ID);
     check(voicevox_synthesizer_tts(synth, short_text, 3, tts_opts, &wav_len, &wav_ptr),
           "tts_short");
-    printf("SYNTH_SHORT wav_bytes=%zu\n", (size_t)wav_len);
+    printf("PERF_METRIC stage=tts_short wall_ms=%.1f cpu_ms=%.1f wav_bytes=%zu\n",
+           now_ms(CLOCK_MONOTONIC) - w0, now_ms(CLOCK_PROCESS_CPUTIME_ID) - c0, (size_t)wav_len);
     if (wav_len <= 44) {
         fprintf(stderr, "ERROR: short wav too small\n");
         return 1;
@@ -121,9 +138,12 @@ int main(int argc, char **argv) {
         "ピークメモリと定常メモリの推移を検証しています。";
     wav_len = 0;
     wav_ptr = NULL;
+    w0 = now_ms(CLOCK_MONOTONIC);
+    c0 = now_ms(CLOCK_PROCESS_CPUTIME_ID);
     check(voicevox_synthesizer_tts(synth, long_text, 3, tts_opts, &wav_len, &wav_ptr),
           "tts_long");
-    printf("SYNTH_LONG wav_bytes=%zu\n", (size_t)wav_len);
+    printf("PERF_METRIC stage=tts_long wall_ms=%.1f cpu_ms=%.1f wav_bytes=%zu\n",
+           now_ms(CLOCK_MONOTONIC) - w0, now_ms(CLOCK_PROCESS_CPUTIME_ID) - c0, (size_t)wav_len);
     if (wav_len <= 44) {
         fprintf(stderr, "ERROR: long wav too small\n");
         return 1;
@@ -131,9 +151,60 @@ int main(int argc, char **argv) {
     if (out_long_wav && write_wav_file(out_long_wav, wav_ptr, wav_len) != 0) {
         return 1;
     }
+    uintptr_t expected_long_pcm_bytes = wav_len - 44;
     voicevox_bytes_free(wav_ptr);
 
     print_rss("after_synth_long");
+
+    /* Verify adaptive streaming render (first chunk 38 frames, subsequent chunks 188 frames) */
+    w0 = now_ms(CLOCK_MONOTONIC);
+    c0 = now_ms(CLOCK_PROCESS_CPUTIME_ID);
+    char *query_json = NULL;
+    check(voicevox_synthesizer_create_audio_query(synth, long_text, 3, &query_json),
+          "create_audio_query");
+    VoicevoxAudioFeature *feat = NULL;
+    check(voicevox_synthesizer_create_audio_feature(
+              synth, query_json, 3, voicevox_make_default_synthesis_options(), &feat),
+          "create_audio_feature");
+    voicevox_string_free(query_json);
+
+    uintptr_t total_frames = voicevox_audio_feature_len(feat);
+    uintptr_t pos = 0;
+    uintptr_t total_stream_pcm = 0;
+    double ttfb_ms = -1.0;
+    while (pos < total_frames) {
+        uintptr_t step = (pos == 0) ? 38 : 188;
+        uintptr_t end = pos + step;
+        if (end > total_frames) {
+            end = total_frames;
+        }
+        VoicevoxAudioFeatureSlice slice;
+        check(voicevox_audio_feature_slice(feat, pos, end, false, true, false, &slice),
+              "audio_feature_slice");
+        uintptr_t pcm_len = 0;
+        uint8_t *pcm_ptr = NULL;
+        check(voicevox_synthesizer_render(synth, slice, &pcm_len, &pcm_ptr), "synthesizer_render");
+        if (ttfb_ms < 0.0) {
+            ttfb_ms = now_ms(CLOCK_MONOTONIC) - w0;
+        }
+        total_stream_pcm += pcm_len;
+        if (pcm_ptr != NULL && pcm_ptr != voicevox_empty_bytes) {
+            voicevox_bytes_free(pcm_ptr);
+        }
+        pos = end;
+    }
+    voicevox_audio_feature_delete(feat);
+    printf("PERF_METRIC stage=adaptive_stream_long ttfb_ms=%.1f wall_ms=%.1f cpu_ms=%.1f "
+           "frames=%zu pcm_bytes=%zu\n",
+           ttfb_ms, now_ms(CLOCK_MONOTONIC) - w0, now_ms(CLOCK_PROCESS_CPUTIME_ID) - c0,
+           (size_t)total_frames, (size_t)total_stream_pcm);
+    if (total_stream_pcm != expected_long_pcm_bytes) {
+        fprintf(stderr, "ERROR: stream pcm bytes mismatch (%zu vs %zu)\n",
+                (size_t)total_stream_pcm, (size_t)expected_long_pcm_bytes);
+        return 1;
+    }
+
+    print_rss("after_adaptive_stream");
 
     check(voicevox_synthesizer_unload_voice_model(synth, &model_id), "unload_voice_model");
     print_rss("after_unload_immediate");

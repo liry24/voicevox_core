@@ -5061,6 +5061,7 @@ dependencies = [
  "indexmap 2.13.0",
  "itertools 0.10.5",
  "jlabel",
+ "libc",
  "libloading 0.7.3",
  "ndarray",
  "num-bigint",

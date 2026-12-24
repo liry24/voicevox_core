@@ -150,7 +150,13 @@ impl Inner {
     }
 
     fn purge_resources(&self) {
-        *self.resources.lock().unwrap() = None;
+        let mut guard = self.resources.lock().unwrap();
+        if guard.take().is_some() {
+            // `Resources` (and MeCab's `MAP_SHARED` dictionary mappings) have now been unmapped.
+            // Advise the kernel while still holding `resources` so a concurrent reload cannot race
+            // with page-cache eviction.
+            evict_openjtalk_dict_page_cache(&self.dict_dir);
+        }
     }
 
     #[cfg(test)]
@@ -158,6 +164,35 @@ impl Inner {
         self.resources.lock().unwrap().is_some()
     }
 }
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Ok(resources) = self.resources.get_mut()
+            && resources.take().is_some()
+        {
+            evict_openjtalk_dict_page_cache(&self.dict_dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn evict_openjtalk_dict_page_cache(dict_dir: &Utf8Path) {
+    use std::os::fd::AsRawFd as _;
+
+    const DICT_FILES: [&str; 4] = ["sys.dic", "matrix.bin", "char.bin", "unk.dic"];
+    for name in DICT_FILES {
+        if let Ok(file) = std::fs::File::open(dict_dir.join(name)) {
+            // SAFETY: `file` is a valid open read-only descriptor and MeCab has already unmapped
+            // the dictionary files; best-effort eviction of clean page-cache pages.
+            unsafe {
+                let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_openjtalk_dict_page_cache(_dict_dir: &Utf8Path) {}
 
 impl FullcontextExtractor for Inner {
     fn extract_fullcontext(&self, text: &str) -> anyhow::Result<Vec<String>> {

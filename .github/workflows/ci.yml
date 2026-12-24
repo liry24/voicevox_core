@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust fmt, clippy & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/rust-toolchain-from-file
+        with:
+          components: clippy,rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Validate Cargo.lock
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint (clippy)
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+        run: |
+          cargo clippy -p voicevox_core --lib --tests --features load-onnxruntime -- -D clippy::all -D warnings --no-deps
+          cargo clippy -p voicevox_core_c_api --lib --features load-onnxruntime -- -D clippy::all -D warnings --no-deps
+
+      - name: Run unit tests (default low-memory profile)
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+        run: |
+          cargo test -p voicevox_core --lib --features load-onnxruntime -- \
+            --skip create_sing_methods_works \
+            --skip predict_sing_f0_works \
+            --skip predict_sing_volume_works \
+            --skip sf_decode_works
+
+      - name: Run singing domain unit tests (VV_CORE_TALK_ONLY=false)
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+          VV_CORE_TALK_ONLY: "false"
+        run: |
+          cargo test -p voicevox_core --lib --features load-onnxruntime -- \
+            create_sing_methods_works \
+            predict_sing_f0_works \
+            predict_sing_volume_works \
+            sf_decode_works
+
+  build-and-smoke:
+    name: Build Linux x64 C API & RSS/PCM smoke
+    needs: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libjemalloc2
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/rust-toolchain-from-file
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build, package, and run C smoke & PCM parity benchmark
+        id: build
+        run: |
+          TAG="dev-${GITHUB_SHA::8}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          bash scripts/build_and_smoke_linux.sh "${TAG}" "dist/benchmark-summary.md"
+          {
+            echo "### Linux x64 Smoke & RSS Benchmark (\`${TAG}\`)"
+            echo ""
+            cat dist/benchmark-summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: voicevox_core-linux-x64-${{ steps.build.outputs.tag }}
+          retention-days: 7
+          path: |
+            dist/voicevox_core-linux-x64-${{ steps.build.outputs.tag }}.tar.gz
+            dist/voicevox_core-linux-x64-${{ steps.build.outputs.tag }}.tar.gz.sha256

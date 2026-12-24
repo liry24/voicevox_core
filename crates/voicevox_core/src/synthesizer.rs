@@ -1395,6 +1395,10 @@ fn compute_vocoder_chunk_ranges(
     max_chunk_frames: usize,
 ) -> Vec<std::ops::Range<usize>> {
     if total_frames == 0 || max_chunk_frames == 0 || total_frames <= max_chunk_frames {
+        #[expect(
+            clippy::single_range_in_vec_init,
+            reason = "returns a single contiguous frame-range chunk covering the utterance"
+        )]
         return vec![0..total_frames];
     }
 

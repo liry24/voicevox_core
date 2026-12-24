@@ -1,0 +1,205 @@
+name: Release Linux x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.17.1-liry.4). Leave empty to auto-increment v0.17.1-liry.<N+1>."
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Build, test, and upload artifact without creating git tag or GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Verify, Build & Release Linux x64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            CREATE_TAG="false"
+            DRY_RUN="false"
+          else
+            RAW="$(echo "${INPUT_VERSION}" | xargs)"
+            if [[ -z "${RAW}" ]]; then
+              LATEST="$(git tag -l 'v0.17.1-liry.*' --sort=-v:refname | head -n 1 || true)"
+              if [[ -n "${LATEST}" && "${LATEST}" =~ ^v0\.17\.1-liry\.([0-9]+)$ ]]; then
+                NEXT="$((BASH_REMATCH[1] + 1))"
+                TAG="v0.17.1-liry.${NEXT}"
+              else
+                TAG="v0.17.1-liry.1"
+              fi
+            else
+              TAG="${RAW}"
+              if [[ "${TAG}" != v* ]]; then
+                TAG="v${TAG}"
+              fi
+            fi
+            CREATE_TAG="true"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version tag: ${TAG}"
+            exit 1
+          fi
+
+          if [[ "${CREATE_TAG}" == "true" && "${DRY_RUN}" != "true" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::Git tag ${TAG} already exists"
+              exit 1
+            fi
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              echo "::error::GitHub Release ${TAG} already exists"
+              exit 1
+            fi
+          fi
+
+          PREV_TAG="$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "${TAG}" | head -n 1 || true)"
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "${TAG}" =~ -(alpha|beta|rc) ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "create_tag=${CREATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} prev_tag=${PREV_TAG:-<none>} create_tag=${CREATE_TAG} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN}"
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libjemalloc2
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/rust-toolchain-from-file
+        with:
+          components: clippy,rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Validate Cargo.lock, rustfmt, clippy & unit tests
+        env:
+          VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT: "0"
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo fmt --all -- --check
+          cargo clippy -p voicevox_core --lib --tests --features load-onnxruntime -- -D clippy::all -D warnings --no-deps
+          cargo clippy -p voicevox_core_c_api --lib --features load-onnxruntime -- -D clippy::all -D warnings --no-deps
+          cargo test -p voicevox_core --lib --features load-onnxruntime -- \
+            --skip create_sing_methods_works \
+            --skip predict_sing_f0_works \
+            --skip predict_sing_volume_works \
+            --skip sf_decode_works
+          VV_CORE_TALK_ONLY=false cargo test -p voicevox_core --lib --features load-onnxruntime -- \
+            create_sing_methods_works \
+            predict_sing_f0_works \
+            predict_sing_volume_works \
+            sf_decode_works
+
+      - name: Build, package, and run C smoke & PCM parity benchmark
+        run: |
+          bash scripts/build_and_smoke_linux.sh "${{ steps.ver.outputs.tag }}" "dist/benchmark-summary.md"
+          {
+            echo "### Release Verification (\`${{ steps.ver.outputs.tag }}\`)"
+            echo ""
+            cat dist/benchmark-summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: voicevox_core-linux-x64-${{ steps.ver.outputs.tag }}
+          path: |
+            dist/voicevox_core-linux-x64-${{ steps.ver.outputs.tag }}.tar.gz
+            dist/voicevox_core-linux-x64-${{ steps.ver.outputs.tag }}.tar.gz.sha256
+
+      - name: Create git tag and publish GitHub Release
+        if: steps.ver.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          PREV_TAG: ${{ steps.ver.outputs.prev_tag }}
+          CREATE_TAG: ${{ steps.ver.outputs.create_tag }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${CREATE_TAG}" == "true" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+          NOTES_FILE="dist/release-notes.md"
+          {
+            echo "Low-memory & low-CPU fork build of \`VOICEVOX/voicevox_core\` for Linux x64 (100% C ABI compatible with \`0.17.1\`, glibc >= 2.36)."
+            echo ""
+            echo "### What's Changed"
+            if [[ -n "${PREV_TAG}" ]]; then
+              git log --first-parent --pretty=format:"- %s (%h)" "${PREV_TAG}..${GITHUB_SHA}"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            else
+              git log -n 20 --first-parent --pretty=format:"- %s (%h)" "${GITHUB_SHA}"
+              echo ""
+            fi
+            echo ""
+            echo "### Measured Benchmark (\`0.vvm\` + \`libvoicevox_onnxruntime.so.1.23.2\` + \`libjemalloc.so.2\`)"
+            echo ""
+            cat dist/benchmark-summary.md
+          } > "${NOTES_FILE}"
+
+          ARCHIVE="dist/voicevox_core-linux-x64-${TAG}.tar.gz"
+          SHA_FILE="${ARCHIVE}.sha256"
+          EXTRA_ARGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${TAG}" "${ARCHIVE}" "${SHA_FILE}" \
+            --title "${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            "${EXTRA_ARGS[@]}"

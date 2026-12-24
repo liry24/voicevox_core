@@ -558,4 +558,91 @@ mod tests {
         assert!(open_jtalk.0.0.is_loaded());
         assert_eq!(reloaded, testdata_hello_hiho());
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn purge_and_drop_evict_dict_page_cache() {
+        use std::{os::fd::AsRawFd as _, path::Path};
+
+        fn count_resident_pages(path: &Path) -> usize {
+            let file = std::fs::File::open(path).unwrap();
+            let len = usize::try_from(file.metadata().unwrap().len()).unwrap();
+            assert!(len > 0);
+            // SAFETY: querying OS page size via sysconf has no preconditions.
+            let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            // SAFETY: read-only MAP_PRIVATE mapping of an open file descriptor for its exact size.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+            let num_pages = len.div_ceil(page_size);
+            let mut vec = vec![0u8; num_pages];
+            // SAFETY: `ptr` spans `len` bytes and `vec` has `len.div_ceil(page_size)` entries.
+            let rc = unsafe { libc::mincore(ptr, len, vec.as_mut_ptr()) };
+            // SAFETY: `ptr` and `len` originate from the matching `mmap` call above.
+            let _ = unsafe { libc::munmap(ptr, len) };
+            assert_eq!(rc, 0);
+            vec.iter().filter(|&&b| (b & 1) != 0).count()
+        }
+
+        // Copy dictionary files into an isolated directory and flush dirty pages so parallel tests
+        // using `OPEN_JTALK_DIC_DIR` never interfere with `mincore` measurements.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(OPEN_JTALK_DIC_DIR).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let dst_path = tmp_dir.path().join(entry.file_name());
+            let mut src = std::fs::File::open(&src_path).unwrap();
+            let mut dst = std::fs::File::create(&dst_path).unwrap();
+            std::io::copy(&mut src, &mut dst).unwrap();
+            dst.sync_data().unwrap();
+        }
+        let dict_dir = camino::Utf8PathBuf::try_from(tmp_dir.path().to_path_buf()).unwrap();
+        let sys_dic = tmp_dir.path().join("sys.dic");
+
+        let open_jtalk = super::nonblocking::OpenJtalk::new(&dict_dir).await.unwrap();
+        let first = open_jtalk
+            .0
+            .extract_fullcontext("こんにちは、ヒホです。")
+            .unwrap();
+        assert_eq!(first, testdata_hello_hiho());
+        assert!(
+            count_resident_pages(&sys_dic) > 0,
+            "expected sys.dic pages resident after analysis"
+        );
+
+        open_jtalk.0.purge_resources_on_empty();
+        assert_eq!(
+            count_resident_pages(&sys_dic),
+            0,
+            "expected purge_resources_on_empty() to evict clean sys.dic page cache"
+        );
+
+        let reloaded = open_jtalk
+            .0
+            .extract_fullcontext("こんにちは、ヒホです。")
+            .unwrap();
+        assert_eq!(reloaded, testdata_hello_hiho());
+        assert!(
+            count_resident_pages(&sys_dic) > 0,
+            "expected sys.dic pages resident after reload"
+        );
+
+        drop(open_jtalk);
+        assert_eq!(
+            count_resident_pages(&sys_dic),
+            0,
+            "expected Drop for Inner to evict clean sys.dic page cache"
+        );
+    }
 }

@@ -287,6 +287,11 @@ impl<A: Async> Inner<A> {
 
         let zip = &mut self.borrow_zip().lock().await.0;
 
+        type DomainLoadInput<D> = (
+            EnumMap<<D as InferenceDomain>::Operation, (usize, ModelFile)>,
+            StyleIdToInnerVoiceId,
+        );
+
         #[expect(
             clippy::too_many_arguments,
             reason = "internal domain loader keeps zip, path, and error closures explicit"
@@ -297,10 +302,7 @@ impl<A: Async> Inner<A> {
             >,
             path: &Path,
             mmap_vvm: bool,
-            domain: Option<(
-                EnumMap<D::Operation, (usize, ModelFile)>,
-                StyleIdToInnerVoiceId,
-            )>,
+            domain: Option<DomainLoadInput<D>>,
             rt: &'static R,
             options: &EnumMap<D::Operation, InferenceSessionOptions>,
             read_error: impl Fn(&str, anyhow::Error) -> LoadModelError,

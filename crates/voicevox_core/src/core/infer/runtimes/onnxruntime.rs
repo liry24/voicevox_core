@@ -208,10 +208,10 @@ fn setup(
 
     let env = Environment::current()?;
 
-    if mem_cfg.ort_arena == OrtArenaMode::Shared {
-        if let Err(err) = register_shared_cpu_arena(&env) {
-            warn!("failed to register shared CPU arena allocator: {err:#}");
-        }
+    if mem_cfg.ort_arena == OrtArenaMode::Shared
+        && let Err(err) = register_shared_cpu_arena(&env)
+    {
+        warn!("failed to register shared CPU arena allocator: {err:#}");
     }
 
     // `Environment`の数がゼロだとC API側で謎のdouble freeが起きてSEGVするため、プロセスの終了までゼロにならないようワークアラウンド。

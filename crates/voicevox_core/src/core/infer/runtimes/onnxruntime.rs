@@ -14,8 +14,11 @@
 use std::{
     ffi::CStr,
     fmt::{Debug, Display},
-    mem,
-    sync::{Arc, LazyLock, OnceLock},
+    ptr,
+    sync::{
+        Arc, LazyLock, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     vec,
 };
 
@@ -39,7 +42,7 @@ use crate::error::ErrorRepr;
 use super::super::{
     super::{
         devices::{DeviceSpec, GpuSpec, SupportedDevices},
-        memory_config::{MemoryConfig, OrtArenaMode},
+        memory_config::{MemoryConfig, OrtArenaMode, OrtOptLevel},
         voice_model::ModelBytes,
     },
     InferenceRuntime, InferenceSessionOptions, InputScalarKind, OutputScalarKind, OutputTensor,
@@ -50,6 +53,114 @@ const LIB_MIN_REQUIRED_MINOR_VERSION: u32 = ort::sys::ORT_API_VERSION;
 const LIB_MAX_SUPPORTED_MINOR_VERSION: u32 = 29;
 
 static SINGLETON: once_cell::sync::OnceCell<Inner> = once_cell::sync::OnceCell::new();
+
+/// Coordinates creation of CPU sessions that share the ORT Environment's CPU `BFCArena`
+/// with full arena reclamation (`UnregisterAllocator` + re-registration) once the last
+/// tracked session in the process is dropped.
+///
+/// `InferenceSession::Run()` calls `BFCArena::Shrink()` before returning output tensors,
+/// so output regions stay retained in the shared arena even after all voice models are
+/// unloaded. Recycling the registered shared allocator when `live_sessions` drops to `0`
+/// destroys the old `BFCArena` and returns all retained chunks to the process allocator.
+struct SharedArenaState {
+    /// Read-locked while constructing a shared-arena CPU session; write-locked while
+    /// unregistering and re-registering the shared CPU arena when `live_sessions == 0`.
+    lifecycle: RwLock<()>,
+    live_sessions: AtomicUsize,
+    arena_registered: AtomicBool,
+    needs_recycle: AtomicBool,
+    /// Process-lifetime `Arc<Environment>` retained by `setup()` so teardown-time
+    /// `TrackedSession::drop` never triggers a second `CreateEnv` via `Environment::current()`.
+    env: OnceLock<Arc<Environment>>,
+}
+
+impl SharedArenaState {
+    const fn new() -> Self {
+        Self {
+            lifecycle: RwLock::new(()),
+            live_sessions: AtomicUsize::new(0),
+            arena_registered: AtomicBool::new(false),
+            needs_recycle: AtomicBool::new(false),
+            env: OnceLock::new(),
+        }
+    }
+
+    fn mark_registered(&self) {
+        self.arena_registered.store(true, Ordering::Release);
+    }
+
+    fn try_recycle_with<U, R>(&self, unregister: U, reregister: R)
+    where
+        U: FnOnce() -> anyhow::Result<()>,
+        R: FnOnce() -> anyhow::Result<()>,
+    {
+        let _write_guard = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+
+        if self.live_sessions.load(Ordering::Acquire) != 0
+            || !self.arena_registered.load(Ordering::Acquire)
+            || !self.needs_recycle.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        if let Err(err) = unregister() {
+            warn!("failed to unregister shared CPU arena allocator: {err:#}");
+            return;
+        }
+        self.arena_registered.store(false, Ordering::Release);
+        self.needs_recycle.store(false, Ordering::Release);
+
+        match reregister() {
+            Ok(()) => {
+                self.arena_registered.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                warn!("failed to re-register shared CPU arena allocator: {err:#}");
+            }
+        }
+    }
+}
+
+static SHARED_ARENA: SharedArenaState = SharedArenaState::new();
+
+#[derive(Debug)]
+pub(crate) struct TrackedSession {
+    inner: Option<async_lock::Mutex<ort::session::Session>>,
+    tracks_shared_arena: bool,
+}
+
+impl TrackedSession {
+    fn new(sess: ort::session::Session, tracks_shared_arena: bool) -> Self {
+        Self {
+            inner: Some(async_lock::Mutex::new(sess)),
+            tracks_shared_arena,
+        }
+    }
+
+    fn mutex(&self) -> &async_lock::Mutex<ort::session::Session> {
+        self.inner
+            .as_ref()
+            .expect("session is only taken during Drop")
+    }
+}
+
+impl Drop for TrackedSession {
+    fn drop(&mut self) {
+        // Destroy the underlying `OrtSession` first so its `std::shared_ptr<IAllocator>`
+        // reference to the shared CPU BFCArena is released before unregistering the arena.
+        drop(self.inner.take());
+
+        if !self.tracks_shared_arena {
+            return;
+        }
+
+        let prev = SHARED_ARENA.live_sessions.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "shared arena live_sessions underflow");
+        if prev == 1 {
+            recycle_shared_cpu_arena_if_idle();
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Inner {
@@ -208,61 +319,75 @@ fn setup(
 
     let env = Environment::current()?;
 
-    if mem_cfg.ort_arena == OrtArenaMode::Shared
-        && let Err(err) = register_shared_cpu_arena(&env)
-    {
-        warn!("failed to register shared CPU arena allocator: {err:#}");
+    if mem_cfg.ort_arena == OrtArenaMode::Shared {
+        match register_shared_cpu_arena(&env) {
+            Ok(()) => SHARED_ARENA.mark_registered(),
+            Err(err) => warn!("failed to register shared CPU arena allocator: {err:#}"),
+        }
     }
 
     // `Environment`の数がゼロだとC API側で謎のdouble freeが起きてSEGVするため、プロセスの終了までゼロにならないようワークアラウンド。
+    // プロセス終了時の`.fini_array`以降に`Environment::current()`を呼んで二重`CreateEnv`を起こすのも防ぐため、
+    // 同じ`Arc<Environment>`を`SHARED_ARENA.env`に保持する。
     // TODO: このワークアラウンドによる microsoft/onnxruntime#24579 の可能性が否定しきれないため要調査。
-    mem::forget(env);
+    if let Err(env) = SHARED_ARENA.env.set(env) {
+        std::mem::forget(env);
+    }
 
     Ok(())
 }
 
-fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
-    use std::ptr;
-
-    let api = ort::api();
-    let check_status = |status: ort::sys::OrtStatusPtr| -> anyhow::Result<()> {
-        if status.0.is_null() {
-            return Ok(());
-        }
-        // SAFETY: `status` is a valid non-null `OrtStatus*` returned by ORT C API.
-        let msg = unsafe {
-            let ptr = (api.GetErrorMessage)(status.0);
-            let msg = if ptr.is_null() {
-                "unknown ORT error".to_owned()
-            } else {
-                CStr::from_ptr(ptr).to_string_lossy().into_owned()
-            };
-            (api.ReleaseStatus)(status.0);
-            msg
+fn check_ort_status(api: &ort::sys::OrtApi, status: ort::sys::OrtStatusPtr) -> anyhow::Result<()> {
+    if status.0.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `status` is a valid non-null `OrtStatus*` returned by ORT C API.
+    let msg = unsafe {
+        let ptr = (api.GetErrorMessage)(status.0);
+        let msg = if ptr.is_null() {
+            "unknown ORT error".to_owned()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
         };
-        bail!("{msg}")
+        (api.ReleaseStatus)(status.0);
+        msg
     };
+    bail!("{msg}")
+}
 
-    let mut mem_info = ptr::null_mut();
-    // SAFETY: valid out pointer passed to `CreateCpuMemoryInfo`.
-    check_status(unsafe {
-        (api.CreateCpuMemoryInfo)(
-            ort::sys::OrtAllocatorType::OrtArenaAllocator,
-            ort::sys::OrtMemType::OrtMemTypeDefault,
-            &mut mem_info,
-        )
-    })?;
+struct CpuArenaMemInfoGuard(*mut ort::sys::OrtMemoryInfo);
 
-    struct MemInfoGuard(*mut ort::sys::OrtMemoryInfo);
-    impl Drop for MemInfoGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: owned `OrtMemoryInfo*`.
-                unsafe { (ort::api().ReleaseMemoryInfo)(self.0) };
-            }
+impl CpuArenaMemInfoGuard {
+    fn new(api: &ort::sys::OrtApi) -> anyhow::Result<Self> {
+        let mut mem_info = ptr::null_mut();
+        // SAFETY: valid out pointer passed to `CreateCpuMemoryInfo`.
+        check_ort_status(api, unsafe {
+            (api.CreateCpuMemoryInfo)(
+                ort::sys::OrtAllocatorType::OrtArenaAllocator,
+                ort::sys::OrtMemType::OrtMemTypeDefault,
+                &mut mem_info,
+            )
+        })?;
+        Ok(Self(mem_info))
+    }
+
+    fn as_ptr(&self) -> *const ort::sys::OrtMemoryInfo {
+        self.0
+    }
+}
+
+impl Drop for CpuArenaMemInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned `OrtMemoryInfo*`.
+            unsafe { (ort::api().ReleaseMemoryInfo)(self.0) };
         }
     }
-    let _mem_info_guard = MemInfoGuard(mem_info);
+}
+
+fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
+    let api = ort::api();
+    let mem_info = CpuArenaMemInfoGuard::new(api)?;
 
     let keys = [
         c"initial_chunk_size_bytes".as_ptr(),
@@ -271,7 +396,7 @@ fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
     let values = [0usize, 1usize]; // on-demand initial chunk, kSameAsRequested
     let mut arena_cfg = ptr::null_mut();
     // SAFETY: `keys` and `values` have matching length `2`.
-    check_status(unsafe {
+    check_ort_status(api, unsafe {
         (api.CreateArenaCfgV2)(keys.as_ptr(), values.as_ptr(), keys.len(), &mut arena_cfg)
     })?;
 
@@ -287,11 +412,11 @@ fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
     let _arena_cfg_guard = ArenaCfgGuard(arena_cfg);
 
     // SAFETY: `env`, `mem_info`, and `arena_cfg` are valid pointers.
-    check_status(unsafe {
+    check_ort_status(api, unsafe {
         (api.CreateAndRegisterAllocatorV2)(
             env.ptr().cast_mut(),
             c"CPUExecutionProvider".as_ptr(),
-            mem_info,
+            mem_info.as_ptr(),
             arena_cfg,
             ptr::null(),
             ptr::null(),
@@ -300,6 +425,30 @@ fn register_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
     })?;
 
     Ok(())
+}
+
+fn unregister_shared_cpu_arena(env: &Environment) -> anyhow::Result<()> {
+    let api = ort::api();
+    let mem_info = CpuArenaMemInfoGuard::new(api)?;
+
+    // SAFETY: `env` and `mem_info` are valid pointers; caller holds `SHARED_ARENA.lifecycle`
+    // write lock with `live_sessions == 0`.
+    check_ort_status(api, unsafe {
+        (api.UnregisterAllocator)(env.ptr().cast_mut(), mem_info.as_ptr())
+    })?;
+
+    Ok(())
+}
+
+fn recycle_shared_cpu_arena_if_idle() {
+    let Some(env) = SHARED_ARENA.env.get() else {
+        return;
+    };
+
+    SHARED_ARENA.try_recycle_with(
+        || unregister_shared_cpu_arena(env),
+        || register_shared_cpu_arena(env),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +485,7 @@ impl TargetLibOnnxruntimeInfo<'_> {
 }
 
 impl InferenceRuntime for self::blocking::Onnxruntime {
-    type Session = async_lock::Mutex<ort::session::Session>; // WASMでは`ort`を利用しないので、ここはasync-lockを用いてよいはず
+    type Session = TrackedSession; // WASMでは`ort`を利用しないので、内部でasync-lockを用いてよいはず
     type RunContext = OnnxruntimeRunContext;
 
     const DISPLAY_NAME: &'static str = if cfg!(feature = "load-onnxruntime") {
@@ -389,8 +538,13 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             LazyLock::new(|| ort::info().starts_with("VOICEVOX ORT Build Info: "));
 
         let mem_cfg = MemoryConfig::get();
+        let opt_level = match mem_cfg.effective_ort_opt_level() {
+            OrtOptLevel::Level1 => GraphOptimizationLevel::Level1,
+            OrtOptLevel::Level2 => GraphOptimizationLevel::Level2,
+            OrtOptLevel::Level3 => GraphOptimizationLevel::Level3,
+        };
         let mut builder = ort::session::Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .with_optimization_level(opt_level)
             .map_err(ort::Error::<()>::from)?;
 
         if mem_cfg.ort_disable_prepacking {
@@ -405,206 +559,251 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                 .map_err(ort::Error::<()>::from)?;
         }
 
-        match options.device {
-            DeviceSpec::Cpu => {
-                if mem_cfg.should_flush_to_zero() {
-                    builder = builder
-                        .with_flush_to_zero()
-                        .map_err(ort::Error::<()>::from)?;
+        let use_shared_arena =
+            options.device == DeviceSpec::Cpu && mem_cfg.ort_arena == OrtArenaMode::Shared;
+
+        // Scope the shared-arena read lock strictly around session creation and counter update
+        // so that `_arena_guard` is always released before `TrackedSession` is constructed
+        // (preventing a self-deadlock if a later `?` drops `TrackedSession`).
+        let (raw_sess, tracks_shared_arena) = {
+            let _arena_guard = use_shared_arena.then(|| {
+                SHARED_ARENA
+                    .lifecycle
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            let track_shared_arena =
+                use_shared_arena && SHARED_ARENA.arena_registered.load(Ordering::Acquire);
+
+            match options.device {
+                DeviceSpec::Cpu => {
+                    if mem_cfg.should_flush_to_zero() {
+                        builder = builder
+                            .with_flush_to_zero()
+                            .map_err(ort::Error::<()>::from)?;
+                    }
+                    if mem_cfg.ort_arena != OrtArenaMode::Default || mem_cfg.global_threads > 0 {
+                        builder = builder
+                            .with_parallel_execution(false)
+                            .map_err(ort::Error::<()>::from)?
+                            .with_intra_op_spinning(false)
+                            .map_err(ort::Error::<()>::from)?
+                            .with_inter_op_spinning(false)
+                            .map_err(ort::Error::<()>::from)?;
+                    }
+                    match mem_cfg.ort_arena {
+                        OrtArenaMode::Disabled => {
+                            builder = builder
+                                .with_memory_pattern(mem_cfg.ort_mem_pattern)
+                                .map_err(ort::Error::<()>::from)?
+                                .with_device_allocated_initializers()
+                                .map_err(ort::Error::<()>::from)?;
+                            CPUExecutionProvider::default()
+                                .with_arena_allocator(false)
+                                .register(&mut builder)?;
+                        }
+                        OrtArenaMode::Shared => {
+                            builder = builder
+                                .with_memory_pattern(mem_cfg.ort_mem_pattern)
+                                .map_err(ort::Error::<()>::from)?
+                                .with_device_allocated_initializers()
+                                .map_err(ort::Error::<()>::from)?;
+                            if track_shared_arena {
+                                builder = builder
+                                    .with_env_allocators()
+                                    .map_err(ort::Error::<()>::from)?;
+                            }
+                        }
+                        OrtArenaMode::Default => {}
+                    }
                 }
-                if mem_cfg.ort_arena != OrtArenaMode::Default || mem_cfg.global_threads > 0 {
+                DeviceSpec::Gpu(GpuSpec::Cuda) => {
+                    CUDAExecutionProvider::default()
+                        .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
+                        .register(&mut builder)?;
+                }
+                DeviceSpec::Gpu(GpuSpec::Dml) => {
                     builder = builder
                         .with_parallel_execution(false)
                         .map_err(ort::Error::<()>::from)?
-                        .with_intra_op_spinning(false)
-                        .map_err(ort::Error::<()>::from)?
-                        .with_inter_op_spinning(false)
+                        .with_memory_pattern(false)
                         .map_err(ort::Error::<()>::from)?;
+                    DirectMLExecutionProvider::default().register(&mut builder)?;
                 }
-                match mem_cfg.ort_arena {
-                    OrtArenaMode::Disabled => {
-                        builder = builder
-                            .with_memory_pattern(mem_cfg.ort_mem_pattern)
-                            .map_err(ort::Error::<()>::from)?
-                            .with_device_allocated_initializers()
-                            .map_err(ort::Error::<()>::from)?;
-                        CPUExecutionProvider::default()
-                            .with_arena_allocator(false)
-                            .register(&mut builder)?;
-                    }
-                    OrtArenaMode::Shared => {
-                        builder = builder
-                            .with_memory_pattern(mem_cfg.ort_mem_pattern)
-                            .map_err(ort::Error::<()>::from)?
-                            .with_device_allocated_initializers()
-                            .map_err(ort::Error::<()>::from)?
-                            .with_env_allocators()
-                            .map_err(ort::Error::<()>::from)?;
-                    }
-                    OrtArenaMode::Default => {}
+            };
+
+            let sess = match model {
+                ModelBytes::Onnx(onnx) => builder.commit_from_memory(onnx),
+                ModelBytes::VvBin(bin) => {
+                    ensure!(
+                        *IS_VOICEVOX_ONNXRUNTIME,
+                        "This ONNX Runtime does not support \"vv-bin\" format \
+                         (note: load/link `voicevox_onnxruntime` instead of ` onnxruntime`)",
+                    );
+                    builder
+                        .with_config_entry("session.use_vv_bin", "1")
+                        .map_err(ort::Error::<()>::from)?
+                        .commit_from_memory(bin)
                 }
+            }?;
+
+            if track_shared_arena {
+                SHARED_ARENA.live_sessions.fetch_add(1, Ordering::AcqRel);
+                SHARED_ARENA.needs_recycle.store(true, Ordering::Release);
             }
-            DeviceSpec::Gpu(GpuSpec::Cuda) => {
-                CUDAExecutionProvider::default()
-                    .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
-                    .register(&mut builder)?;
-            }
-            DeviceSpec::Gpu(GpuSpec::Dml) => {
-                builder = builder
-                    .with_parallel_execution(false)
-                    .map_err(ort::Error::<()>::from)?
-                    .with_memory_pattern(false)
-                    .map_err(ort::Error::<()>::from)?;
-                DirectMLExecutionProvider::default().register(&mut builder)?;
-            }
+            (sess, track_shared_arena)
         };
 
-        let sess = match model {
-            ModelBytes::Onnx(onnx) => builder.commit_from_memory(onnx),
-            ModelBytes::VvBin(bin) => {
-                ensure!(
-                    *IS_VOICEVOX_ONNXRUNTIME,
-                    "This ONNX Runtime does not support \"vv-bin\" format \
-                     (note: load/link `voicevox_onnxruntime` instead of ` onnxruntime`)",
-                );
-                builder
-                    .with_config_entry("session.use_vv_bin", "1")
-                    .map_err(ort::Error::<()>::from)?
-                    .commit_from_memory(bin)
-            }
-        }?;
+        let sess = TrackedSession::new(raw_sess, tracks_shared_arena);
 
-        let input_param_infos = sess
-            .inputs()
-            .iter()
-            .map(|info| {
-                let ValueType::Tensor { ty, .. } = info.dtype() else {
-                    bail!(
-                        "unexpected input value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
-                         `ONNX_TYPE_SPARSETENSOR` is supported",
-                        info.name(),
-                    );
-                };
+        let (input_param_infos, output_param_infos) = {
+            let sess_guard = sess.mutex().lock_blocking();
+            let input_param_infos = sess_guard
+                .inputs()
+                .iter()
+                .map(|info| {
+                    let ValueType::Tensor { ty, .. } = info.dtype() else {
+                        bail!(
+                            "unexpected input value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
+                             `ONNX_TYPE_SPARSETENSOR` is supported",
+                            info.name(),
+                        );
+                    };
 
-                let dt = match ty {
-                    TensorElementType::Float32 => Ok(InputScalarKind::Float32),
-                    TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
-                    TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
-                    TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
-                    TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
-                    TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
-                    TensorElementType::Int64 => Ok(InputScalarKind::Int64),
-                    TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
-                    TensorElementType::Bfloat16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16"),
-                    TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
-                    TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
-                    TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
-                    TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
-                    TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
-                    TensorElementType::Complex64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64"),
-                    TensorElementType::Complex128 => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
+                    let dt = match ty {
+                        TensorElementType::Float32 => Ok(InputScalarKind::Float32),
+                        TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
+                        TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
+                        TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
+                        TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
+                        TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
+                        TensorElementType::Int64 => Ok(InputScalarKind::Int64),
+                        TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
+                        TensorElementType::Bfloat16 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16")
+                        }
+                        TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
+                        TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
+                        TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
+                        TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
+                        TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
+                        TensorElementType::Complex64 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64")
+                        }
+                        TensorElementType::Complex128 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
+                        }
+                        TensorElementType::Float8E4M3FN => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
+                        }
+                        TensorElementType::Float8E4M3FNUZ => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
+                        }
+                        TensorElementType::Float8E5M2 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
+                        }
+                        TensorElementType::Float8E5M2FNUZ => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
+                        }
+                        TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
+                        TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
+                        TensorElementType::Undefined => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED")
+                        }
                     }
-                    TensorElementType::Float8E4M3FN => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
-                    }
-                    TensorElementType::Float8E4M3FNUZ => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
-                    }
-                    TensorElementType::Float8E5M2 => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
-                    }
-                    TensorElementType::Float8E5M2FNUZ => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
-                    }
-                    TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
-                    TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
-                    TensorElementType::Undefined => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED"),
-                }
-                .map_err(|actual| {
-                    anyhow!(
-                        "unsupported input datatype `{actual}` for `{}`",
-                        info.name(),
-                    )
-                })?;
+                    .map_err(|actual| {
+                        anyhow!(
+                            "unsupported input datatype `{actual}` for `{}`",
+                            info.name(),
+                        )
+                    })?;
 
-                Ok(ParamInfo {
-                    name: info.name().to_owned().into(),
-                    dt,
-                    ndim: info.dtype().tensor_shape().map(|s| s.len()),
+                    Ok(ParamInfo {
+                        name: info.name().to_owned().into(),
+                        dt,
+                        ndim: info.dtype().tensor_shape().map(|s| s.len()),
+                    })
                 })
-            })
-            .collect::<anyhow::Result<_>>()?;
+                .collect::<anyhow::Result<_>>()?;
 
-        let output_param_infos = sess
-            .outputs()
-            .iter()
-            .map(|info| {
-                let ValueType::Tensor { ty, .. } = info.dtype() else {
-                    bail!(
-                        "unexpected output value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
-                         `ONNX_TYPE_SPARSETENSOR` is supported",
-                        info.name(),
-                    );
-                };
+            let output_param_infos = sess_guard
+                .outputs()
+                .iter()
+                .map(|info| {
+                    let ValueType::Tensor { ty, .. } = info.dtype() else {
+                        bail!(
+                            "unexpected output value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
+                             `ONNX_TYPE_SPARSETENSOR` is supported",
+                            info.name(),
+                        );
+                    };
 
-                let dt = match ty {
-                    TensorElementType::Float32 => Ok(OutputScalarKind::Float32),
-                    TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
-                    TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
-                    TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
-                    TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
-                    TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
-                    TensorElementType::Int64 => Ok(OutputScalarKind::Int64),
-                    TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
-                    TensorElementType::Bfloat16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16"),
-                    TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
-                    TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
-                    TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
-                    TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
-                    TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
-                    TensorElementType::Complex64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64"),
-                    TensorElementType::Complex128 => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
+                    let dt = match ty {
+                        TensorElementType::Float32 => Ok(OutputScalarKind::Float32),
+                        TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
+                        TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
+                        TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
+                        TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
+                        TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
+                        TensorElementType::Int64 => Ok(OutputScalarKind::Int64),
+                        TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
+                        TensorElementType::Bfloat16 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16")
+                        }
+                        TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
+                        TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
+                        TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
+                        TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
+                        TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
+                        TensorElementType::Complex64 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64")
+                        }
+                        TensorElementType::Complex128 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
+                        }
+                        TensorElementType::Float8E4M3FN => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
+                        }
+                        TensorElementType::Float8E4M3FNUZ => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
+                        }
+                        TensorElementType::Float8E5M2 => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
+                        }
+                        TensorElementType::Float8E5M2FNUZ => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
+                        }
+                        TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
+                        TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
+                        TensorElementType::Undefined => {
+                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED")
+                        }
                     }
-                    TensorElementType::Float8E4M3FN => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
-                    }
-                    TensorElementType::Float8E4M3FNUZ => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
-                    }
-                    TensorElementType::Float8E5M2 => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
-                    }
-                    TensorElementType::Float8E5M2FNUZ => {
-                        Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
-                    }
-                    TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
-                    TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
-                    TensorElementType::Undefined => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED"),
-                }
-                .map_err(|actual| {
-                    anyhow!(
-                        "unsupported output datatype `{actual}` for `{}`",
-                        info.name(),
-                    )
-                })?;
+                    .map_err(|actual| {
+                        anyhow!(
+                            "unsupported output datatype `{actual}` for `{}`",
+                            info.name(),
+                        )
+                    })?;
 
-                Ok(ParamInfo {
-                    name: info.name().to_owned().into(),
-                    dt,
-                    ndim: info.dtype().tensor_shape().map(|s| s.len()),
+                    Ok(ParamInfo {
+                        name: info.name().to_owned().into(),
+                        dt,
+                        ndim: info.dtype().tensor_shape().map(|s| s.len()),
+                    })
                 })
-            })
-            .collect::<anyhow::Result<_>>()?;
+                .collect::<anyhow::Result<_>>()?;
 
-        Ok((sess.into(), input_param_infos, output_param_infos))
+            (input_param_infos, output_param_infos)
+        };
+
+        Ok((sess, input_param_infos, output_param_infos))
     }
 
     fn run_blocking(
         OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
     ) -> anyhow::Result<Vec<OutputTensor>> {
-        let mut sess = sess.lock_blocking();
+        let mut sess = sess.mutex().lock_blocking();
         if let Some(run_options) = shared_shrink_run_options()? {
             extract_outputs(&sess.run_with_options(inputs, run_options)?)
         } else {
@@ -620,10 +819,17 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             // `run_async` sets the termination flag on `RunOptions` if the future is dropped,
             // so cancellable runs always use an isolated per-invocation `RunOptions`.
             let run_options = build_fresh_cancellable_run_options()?;
-            extract_outputs(&sess.lock().await.run_async(inputs, &run_options)?.await?)
+            extract_outputs(
+                &sess
+                    .mutex()
+                    .lock()
+                    .await
+                    .run_async(inputs, &run_options)?
+                    .await?,
+            )
         } else {
             ::blocking::unblock(move || {
-                let mut sess = sess.lock_blocking();
+                let mut sess = sess.mutex().lock_blocking();
                 if let Some(run_options) = shared_shrink_run_options()? {
                     extract_outputs(&sess.run_with_options(inputs, run_options)?)
                 } else {
@@ -662,7 +868,7 @@ fn build_fresh_cancellable_run_options() -> anyhow::Result<RunOptions> {
 }
 
 pub(crate) struct OnnxruntimeRunContext {
-    sess: Arc<async_lock::Mutex<ort::session::Session>>,
+    sess: Arc<TrackedSession>,
     inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
 }
 
@@ -681,8 +887,8 @@ impl OnnxruntimeRunContext {
     }
 }
 
-impl From<Arc<async_lock::Mutex<ort::session::Session>>> for OnnxruntimeRunContext {
-    fn from(sess: Arc<async_lock::Mutex<ort::session::Session>>) -> Self {
+impl From<Arc<TrackedSession>> for OnnxruntimeRunContext {
+    fn from(sess: Arc<TrackedSession>) -> Self {
         Self {
             sess,
             inputs: vec![],
@@ -1143,5 +1349,100 @@ mod tests {
             .and_then(|o| o.supported_devices().map_err(Into::into));
         // 環境によって結果が変わるので、関数呼び出しが成功するかどうかの確認のみ行う
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn shared_arena_state_recycles_only_when_idle_and_dirty() {
+        use std::sync::atomic::Ordering;
+
+        let state = super::SharedArenaState::new();
+        let mut unreg_calls = 0usize;
+        let mut rereg_calls = 0usize;
+
+        // Not registered yet -> no-op.
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (0, 0));
+
+        // Registered but never used -> no-op.
+        state.mark_registered();
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (0, 0));
+
+        // Active session present -> skipped.
+        state.live_sessions.fetch_add(1, Ordering::AcqRel);
+        state.needs_recycle.store(true, Ordering::Release);
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (0, 0));
+
+        // Last session dropped -> unregisters and re-registers once.
+        state.live_sessions.fetch_sub(1, Ordering::AcqRel);
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (1, 1));
+        assert!(state.arena_registered.load(Ordering::Acquire));
+        assert!(!state.needs_recycle.load(Ordering::Acquire));
+
+        // Redundant ABA trigger -> skipped since `needs_recycle` was cleared.
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (1, 1));
+
+        // Failed re-registration marks `arena_registered = false`.
+        state.needs_recycle.store(true, Ordering::Release);
+        state.try_recycle_with(
+            || {
+                unreg_calls += 1;
+                Ok(())
+            },
+            || {
+                rereg_calls += 1;
+                anyhow::bail!("simulated re-register failure")
+            },
+        );
+        assert_eq!((unreg_calls, rereg_calls), (2, 2));
+        assert!(!state.arena_registered.load(Ordering::Acquire));
     }
 }

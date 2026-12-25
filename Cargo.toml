@@ -148,4 +148,5 @@ strip = true
 
 [profile.c-api]
 inherits = "release"
+opt-level = 3
 panic = "abort"

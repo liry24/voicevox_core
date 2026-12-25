@@ -6,7 +6,23 @@ SUMMARY_FILE="${2:-}"
 
 export VVCORE_BUILD_DOWNLOAD_AND_COPY_ORT=0
 
-echo "==> Building libvoicevox_core.so (c-api profile)"
+ARCH="$(uname -m)"
+if [[ -n "${VV_CORE_TARGET_CPU+x}" ]]; then
+  TARGET_CPU="${VV_CORE_TARGET_CPU}"
+elif [[ "${ARCH}" == "x86_64" ]]; then
+  TARGET_CPU="x86-64-v3"
+else
+  TARGET_CPU=""
+fi
+if [[ -n "${TARGET_CPU}" ]]; then
+  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=${TARGET_CPU}"
+  if [[ "${ARCH}" == "x86_64" ]]; then
+    export CFLAGS="${CFLAGS:+${CFLAGS} }-march=${TARGET_CPU} -O3"
+    export CXXFLAGS="${CXXFLAGS:+${CXXFLAGS} }-march=${TARGET_CPU} -O3"
+  fi
+fi
+
+echo "==> Building libvoicevox_core.so (c-api profile, target-cpu=${TARGET_CPU:-default})"
 cargo build -p voicevox_core_c_api --features load-onnxruntime --profile c-api
 
 STAGE="dist/voicevox_core-linux-x64-${TAG}"
@@ -18,6 +34,10 @@ sed 's:^//\(#define VOICEVOX_LOAD_ONNXRUNTIME\)$:\1:' \
 cp -v target/c-api/libvoicevox_core.so "${STAGE}/lib/"
 cp -v LICENSE "${STAGE}/"
 echo "${TAG}" > "${STAGE}/VERSION"
+
+SO_SIZE_BYTES="$(stat -c%s "${STAGE}/lib/libvoicevox_core.so")"
+SO_SIZE_MIB="$(awk -v b="${SO_SIZE_BYTES}" 'BEGIN { printf "%.2f", b / 1048576.0 }')"
+echo "BINARY_METRIC file=libvoicevox_core.so bytes=${SO_SIZE_BYTES} mib=${SO_SIZE_MIB} target_cpu=${TARGET_CPU:-default}"
 
 ARCHIVE="voicevox_core-linux-x64-${TAG}.tar.gz"
 tar -czf "dist/${ARCHIVE}" -C dist "voicevox_core-linux-x64-${TAG}"
@@ -55,7 +75,7 @@ JEMALLOC="/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"
 STAGE_ABS="$(cd "${STAGE}" && pwd)"
 
 echo "==> Compiling C smoke & RSS benchmark harness"
-gcc -O2 -I"${STAGE}/include" scripts/smoke_rss.c \
+gcc -O2 -pthread -I"${STAGE}/include" scripts/smoke_rss.c \
   -L"${STAGE}/lib" -lvoicevox_core \
   -Wl,-rpath,"${STAGE_ABS}/lib" \
   -o "${TEST_DIR}/smoke_rss"
@@ -89,7 +109,9 @@ run_case "upstream_default" \
   VV_CORE_PURGE_ALLOCATOR=false \
   VV_CORE_MMAP_VVM=false \
   VV_CORE_ORT_MEM_PATTERN=true \
-  VV_CORE_ORT_FLUSH_TO_ZERO=false
+  VV_CORE_ORT_FLUSH_TO_ZERO=false \
+  VV_CORE_ORT_OPT_LEVEL=1 \
+  VV_CORE_JTALK_MADV_RANDOM=false
 
 run_case "fork_disabled" \
   VV_CORE_ORT_ARENA=disabled \
@@ -103,7 +125,9 @@ run_case "fork_disabled" \
   VV_CORE_PURGE_ALLOCATOR=true \
   VV_CORE_MMAP_VVM=true \
   VV_CORE_ORT_MEM_PATTERN=true \
-  VV_CORE_ORT_FLUSH_TO_ZERO=true
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=1 \
+  VV_CORE_JTALK_MADV_RANDOM=true
 
 run_case "fork_disabled_no_prepack" \
   VV_CORE_ORT_ARENA=disabled \
@@ -117,7 +141,9 @@ run_case "fork_disabled_no_prepack" \
   VV_CORE_PURGE_ALLOCATOR=true \
   VV_CORE_MMAP_VVM=true \
   VV_CORE_ORT_MEM_PATTERN=true \
-  VV_CORE_ORT_FLUSH_TO_ZERO=true
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=1 \
+  VV_CORE_JTALK_MADV_RANDOM=true
 
 run_case "fork_shared" \
   VV_CORE_ORT_ARENA=shared \
@@ -131,7 +157,41 @@ run_case "fork_shared" \
   VV_CORE_PURGE_ALLOCATOR=true \
   VV_CORE_MMAP_VVM=true \
   VV_CORE_ORT_MEM_PATTERN=true \
-  VV_CORE_ORT_FLUSH_TO_ZERO=true
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=1 \
+  VV_CORE_JTALK_MADV_RANDOM=true
+
+run_case "fork_disabled_l2" \
+  VV_CORE_ORT_ARENA=disabled \
+  VV_CORE_ARENA_SHRINK=true \
+  VV_CORE_GLOBAL_THREADS=2 \
+  VV_CORE_TALK_ONLY=true \
+  VV_CORE_LAZY_JTALK=true \
+  VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+  VV_CORE_DECODE_CHUNK_FRAMES=250 \
+  VV_CORE_ORT_DISABLE_PREPACKING=false \
+  VV_CORE_PURGE_ALLOCATOR=true \
+  VV_CORE_MMAP_VVM=true \
+  VV_CORE_ORT_MEM_PATTERN=true \
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=2 \
+  VV_CORE_JTALK_MADV_RANDOM=true
+
+run_case "fork_shared_l2" \
+  VV_CORE_ORT_ARENA=shared \
+  VV_CORE_ARENA_SHRINK=true \
+  VV_CORE_GLOBAL_THREADS=2 \
+  VV_CORE_TALK_ONLY=true \
+  VV_CORE_LAZY_JTALK=true \
+  VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+  VV_CORE_DECODE_CHUNK_FRAMES=250 \
+  VV_CORE_ORT_DISABLE_PREPACKING=false \
+  VV_CORE_PURGE_ALLOCATOR=true \
+  VV_CORE_MMAP_VVM=true \
+  VV_CORE_ORT_MEM_PATTERN=true \
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=2 \
+  VV_CORE_JTALK_MADV_RANDOM=true
 
 echo "==> Verifying PCM parity vs upstream_default"
 PARITY_LOG="${TEST_DIR}/parity.log"
@@ -147,13 +207,26 @@ def read_pcm(path):
 
 base_p, base_s = read_pcm("/tmp/vvtest/upstream_default.wav")
 base_lp, base_ls = read_pcm("/tmp/vvtest/upstream_default_long.wav")
-for name in ("fork_disabled", "fork_disabled_no_prepack", "fork_shared"):
+for name in (
+    "fork_disabled",
+    "fork_disabled_no_prepack",
+    "fork_shared",
+    "fork_disabled_l2",
+    "fork_shared_l2",
+):
     p, s = read_pcm(f"/tmp/vvtest/{name}.wav")
     assert p[:3] == base_p[:3], f"{name} wav format mismatch: {p} vs {base_p}"
     assert len(s) == len(base_s), f"{name} length mismatch: {len(s)} vs {len(base_s)}"
-    max_diff = max(abs(a - b) for a, b in zip(base_s, s))
-    print(f"PCM_PARITY_SHORT mode={name} samples={len(s)} max_abs_diff={max_diff}")
-    assert max_diff <= 16, f"{name} short PCM diff too large: {max_diff}"
+    diffs = [abs(a - b) for a, b in zip(base_s, s)]
+    max_diff = max(diffs)
+    mean_diff = sum(diffs) / len(diffs)
+    print(f"PCM_PARITY_SHORT mode={name} samples={len(s)} max_abs_diff={max_diff} mean_abs_diff={mean_diff:.4f}")
+    if name in ("fork_disabled_l2", "fork_shared_l2"):
+        assert max_diff <= 64 and mean_diff < 1.0, (
+            f"{name} short PCM diff too large: max={max_diff} mean={mean_diff:.4f}"
+        )
+    else:
+        assert max_diff <= 16, f"{name} short PCM diff too large: {max_diff}"
 
     lp, ls = read_pcm(f"/tmp/vvtest/{name}_long.wav")
     assert lp[:3] == base_lp[:3], f"{name} long wav format mismatch: {lp} vs {base_lp}"
@@ -162,7 +235,7 @@ for name in ("fork_disabled", "fork_disabled_no_prepack", "fork_shared"):
     lmax = max(ldiffs)
     lmean = sum(ldiffs) / len(ldiffs)
     print(f"PCM_PARITY_LONG mode={name} samples={len(ls)} max_abs_diff={lmax} mean_abs_diff={lmean:.4f}")
-    if name == "fork_disabled_no_prepack":
+    if name in ("fork_disabled_no_prepack", "fork_disabled_l2", "fork_shared_l2"):
         assert lmax <= 64 and lmean < 1.0, f"{name} long PCM diff too large: max={lmax} mean={lmean:.4f}"
     else:
         assert lmax <= 16, f"{name} long PCM diff too large: {lmax}"
@@ -170,12 +243,14 @@ PY
 
 if [[ -n "${SUMMARY_FILE}" ]]; then
   mkdir -p "$(dirname "${SUMMARY_FILE}")"
-  python3 - "${BENCH_LOG}" "${PARITY_LOG}" "${SHA_LINE}" > "${SUMMARY_FILE}" << 'PY'
+  python3 - "${BENCH_LOG}" "${PARITY_LOG}" "${SHA_LINE}" "${SO_SIZE_MIB}" "${TARGET_CPU:-default}" > "${SUMMARY_FILE}" << 'PY'
 import re, sys
 
 bench_text = open(sys.argv[1], encoding="utf-8").read()
 parity_lines = [l.strip() for l in open(sys.argv[2], encoding="utf-8") if l.strip()]
 sha_line = sys.argv[3]
+so_size_mib = sys.argv[4]
+target_cpu = sys.argv[5]
 
 modes = {}
 cur = None
@@ -194,18 +269,46 @@ for line in bench_text.splitlines():
         kv = dict(p.split("=", 1) for p in line.split()[1:])
         modes[cur][f"perf:{kv['stage']}"] = kv
 
-print("| Mode | Load HWM | Peak HWM | Post-Unload RSS (imm) | Load Wall | Long CPU | Stream TTFB |")
-print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-for name in ("upstream_default", "fork_disabled", "fork_disabled_no_prepack", "fork_shared"):
+mode_order = (
+    "upstream_default",
+    "fork_disabled",
+    "fork_disabled_no_prepack",
+    "fork_shared",
+    "fork_disabled_l2",
+    "fork_shared_l2",
+)
+
+print("| Mode | Load HWM | Peak HWM (1-slot) | Peak HWM (2-slot) | Post-Unload RSS (imm) | Load Wall | Long CPU | Stream TTFB |")
+print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+for name in mode_order:
     d = modes.get(name, {})
     load_hwm = d.get("rss:after_load_vvm", {}).get("hwm_mb", "-")
     peak_hwm = d.get("rss:after_adaptive_stream", {}).get("hwm_mb", "-")
+    peak2_hwm = d.get("rss:after_concurrent_2slot", {}).get("hwm_mb", "-")
     unload_rss = d.get("rss:after_unload_immediate", {}).get("rss_mb", "-")
     load_wall = d.get("perf:load_vvm", {}).get("wall_ms", "-")
     long_cpu = d.get("perf:tts_long", {}).get("cpu_ms", "-")
     ttfb = d.get("perf:adaptive_stream_long", {}).get("ttfb_ms", "-")
-    print(f"| `{name}` | {load_hwm} MB | {peak_hwm} MB | {unload_rss} MB | {load_wall} ms | {long_cpu} ms | {ttfb} ms |")
+    print(f"| `{name}` | {load_hwm} MB | {peak_hwm} MB | {peak2_hwm} MB | {unload_rss} MB | {load_wall} ms | {long_cpu} ms | {ttfb} ms |")
 
+print("")
+print("#### Stream TTFB Breakdown & 2-Slot Concurrency")
+print("")
+print("| Mode | Query | Feature | 1st Render | 2-Slot Wall | 2-Slot CPU | 2-Slot TTFB Max | 2-Slot TTFB Avg |")
+print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+for name in mode_order:
+    d = modes.get(name, {})
+    st = d.get("perf:adaptive_stream_long", {})
+    c2 = d.get("perf:concurrent_2slot", {})
+    print(
+        f"| `{name}` | {st.get('query_ms', '-')} ms | {st.get('feature_ms', '-')} ms "
+        f"| {st.get('first_render_ms', '-')} ms | {c2.get('wall_ms', '-')} ms "
+        f"| {c2.get('cpu_ms', '-')} ms | {c2.get('ttfb_max_ms', '-')} ms "
+        f"| {c2.get('ttfb_avg_ms', '-')} ms |"
+    )
+
+print("")
+print(f"Binary: `libvoicevox_core.so` = `{so_size_mib} MiB` (`target-cpu={target_cpu}`, `opt-level=3`)")
 print("")
 print("```text")
 for pl in parity_lines:

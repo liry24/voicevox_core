@@ -49,7 +49,7 @@ pub(crate) struct MemoryConfig {
     pub(crate) mmap_vvm: bool,
     pub(crate) ort_mem_pattern: bool,
     pub(crate) ort_flush_to_zero: bool,
-    pub(crate) ort_opt_level: Option<OrtOptLevel>,
+    pub(crate) ort_opt_level: OrtOptLevel,
     pub(crate) jtalk_madv_random: bool,
 }
 
@@ -68,7 +68,7 @@ impl Default for MemoryConfig {
             mmap_vvm: true,
             ort_mem_pattern: true,
             ort_flush_to_zero: true,
-            ort_opt_level: None,
+            ort_opt_level: OrtOptLevel::Level1,
             jtalk_madv_random: true,
         }
     }
@@ -97,16 +97,11 @@ impl MemoryConfig {
 
     /// Returns the effective ONNX Runtime graph optimization level.
     ///
-    /// Upstream-compatible `VV_CORE_ORT_ARENA=default` defaults to `Level1` unless
-    /// `VV_CORE_ORT_OPT_LEVEL` is explicitly set; fork low-memory profiles default to `Level2`.
+    /// Defaults to `Level1` (`ORT_ENABLE_BASIC`) across all profiles because `0.vvm`
+    /// benchmarks show no CPU/TTFB gain from `Level2` to offset its extra session-load work,
+    /// while allowing explicit opt-in via `VV_CORE_ORT_OPT_LEVEL=2|3`.
     pub(crate) const fn effective_ort_opt_level(&self) -> OrtOptLevel {
-        if let Some(level) = self.ort_opt_level {
-            return level;
-        }
-        match self.ort_arena {
-            OrtArenaMode::Default => OrtOptLevel::Level1,
-            OrtArenaMode::Disabled | OrtArenaMode::Shared => OrtOptLevel::Level2,
-        }
+        self.ort_opt_level
     }
 
     /// Returns whether Open JTalk's `sys.dic` mapping should be advised with `MADV_RANDOM`.
@@ -170,7 +165,8 @@ impl MemoryConfig {
                 .unwrap_or(defaults.ort_flush_to_zero),
             ort_opt_level: lookup("VV_CORE_ORT_OPT_LEVEL")
                 .as_deref()
-                .and_then(parse_opt_level),
+                .and_then(parse_opt_level)
+                .unwrap_or(defaults.ort_opt_level),
             jtalk_madv_random: lookup("VV_CORE_JTALK_MADV_RANDOM")
                 .as_deref()
                 .and_then(parse_bool)
@@ -228,8 +224,8 @@ mod tests {
         assert!(cfg.ort_mem_pattern);
         assert!(cfg.ort_flush_to_zero);
         assert!(cfg.should_flush_to_zero());
-        assert_eq!(cfg.ort_opt_level, None);
-        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level2);
+        assert_eq!(cfg.ort_opt_level, OrtOptLevel::Level1);
+        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
         assert!(cfg.jtalk_madv_random);
         assert!(cfg.should_advise_jtalk_random());
     }
@@ -249,7 +245,7 @@ mod tests {
             ("VV_CORE_MMAP_VVM", "false"),
             ("VV_CORE_ORT_MEM_PATTERN", "false"),
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "0"),
-            ("VV_CORE_ORT_OPT_LEVEL", "1"),
+            ("VV_CORE_ORT_OPT_LEVEL", "2"),
             ("VV_CORE_JTALK_MADV_RANDOM", "false"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
@@ -267,8 +263,8 @@ mod tests {
         assert!(!cfg.ort_mem_pattern);
         assert!(!cfg.ort_flush_to_zero);
         assert!(!cfg.should_flush_to_zero());
-        assert_eq!(cfg.ort_opt_level, Some(OrtOptLevel::Level1));
-        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
+        assert_eq!(cfg.ort_opt_level, OrtOptLevel::Level2);
+        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level2);
         assert!(!cfg.jtalk_madv_random);
         assert!(!cfg.should_advise_jtalk_random());
 

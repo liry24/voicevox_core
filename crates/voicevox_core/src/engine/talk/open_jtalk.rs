@@ -77,6 +77,7 @@ impl Inner {
                 .load(dict_dir)
                 .inspect_err(|e| tracing::error!("{e:?}"))
                 .map_err(|_| ErrorRepr::NotLoadedOpenjtalkDict)?;
+            let _ = advise_openjtalk_dict_random(dict_dir);
         }
 
         Ok(resources)
@@ -119,8 +120,9 @@ impl Inner {
         mecab
             .load_with_userdic(dict_dir, Some(temp_dict_path))
             .context("辞書を読み込めませんでした。")
-            .map_err(ErrorRepr::UseUserDict)
-            .map_err(Into::into)
+            .map_err(ErrorRepr::UseUserDict)?;
+        let _ = advise_openjtalk_dict_random(dict_dir);
+        Ok(())
     }
 
     // TODO: 中断可能にする
@@ -142,8 +144,9 @@ impl Inner {
             mecab
                 .load_with_userdic(self.dict_dir.as_ref(), None)
                 .context("辞書を読み込めませんでした。")
-                .map_err(ErrorRepr::UseUserDict)
-                .map_err(Into::into)
+                .map_err(ErrorRepr::UseUserDict)?;
+            let _ = advise_openjtalk_dict_random(&self.dict_dir);
+            Ok(())
         } else {
             Self::compile_and_load_userdic(&self.dict_dir, mecab, words)
         }
@@ -173,6 +176,103 @@ impl Drop for Inner {
             evict_openjtalk_dict_page_cache(&self.dict_dir);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_maps_readonly_ranges(
+    maps: &str,
+    target_path: &std::path::Path,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for line in maps.lines() {
+        let mut rest = line.trim_start();
+        let mut next_token = || -> Option<&str> {
+            let end = rest.find(char::is_whitespace)?;
+            let token = &rest[..end];
+            rest = rest[end..].trim_start();
+            Some(token)
+        };
+
+        let Some(addr_range) = next_token() else {
+            continue;
+        };
+        let Some(perms) = next_token() else {
+            continue;
+        };
+        if !perms.starts_with('r') || perms.contains('w') {
+            continue;
+        }
+        // Skip offset, dev, inode; remaining `rest` preserves spaces in pathname.
+        if next_token().is_none() || next_token().is_none() || next_token().is_none() {
+            continue;
+        }
+        let pathname = rest;
+        if pathname.is_empty() || std::path::Path::new(pathname) != target_path {
+            continue;
+        }
+
+        let Some((start_hex, end_hex)) = addr_range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        if start != 0 && end > start {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+#[cfg(target_os = "linux")]
+fn advise_openjtalk_dict_random(dict_dir: &Utf8Path) -> usize {
+    if !crate::core::memory_config::MemoryConfig::get().should_advise_jtalk_random() {
+        return 0;
+    }
+
+    let Ok(target_path) = std::fs::canonicalize(dict_dir.join("sys.dic")) else {
+        return 0;
+    };
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return 0;
+    };
+    // SAFETY: querying OS page size via sysconf has no preconditions.
+    let Ok(page_size) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
+        return 0;
+    };
+    if page_size == 0 {
+        return 0;
+    }
+
+    let mut advised_bytes = 0usize;
+    for (start, end) in parse_proc_maps_readonly_ranges(&maps, &target_path) {
+        let len = end - start;
+        if !start.is_multiple_of(page_size) || !len.is_multiple_of(page_size) {
+            continue;
+        }
+        // SAFETY: `start..end` is a page-aligned read-only mapping of `sys.dic` from
+        // `/proc/self/maps`; `MADV_RANDOM` only disables kernel speculative readahead on the VMA
+        // without mutating or discarding memory.
+        let rc = unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_RANDOM) };
+        if rc == 0 {
+            advised_bytes = advised_bytes.saturating_add(len);
+        } else {
+            tracing::debug!(
+                "madvise(MADV_RANDOM) failed for {} ({start:#x}..{end:#x}): {}",
+                target_path.display(),
+                std::io::Error::last_os_error(),
+            );
+        }
+    }
+    advised_bytes
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_openjtalk_dict_random(_dict_dir: &Utf8Path) -> usize {
+    0
 }
 
 #[cfg(target_os = "linux")]
@@ -643,6 +743,88 @@ mod tests {
             count_resident_pages(&sys_dic),
             0,
             "expected Drop for Inner to evict clean sys.dic page cache"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_maps_readonly_ranges_filters_correctly() {
+        use std::path::Path;
+
+        let maps = "\
+7f0000001000-7f0006241000 r--s 00000000 08:01 12345 /tmp/my dict dir/sys.dic
+7f0006241000-7f0006242000 rw-p 00000000 08:01 12345 /tmp/my dict dir/sys.dic
+7f0006242000-7f0006245000 r--p 00000000 08:01 12346 /tmp/my dict dir/sys.dic
+7f0006245000-7f0006246000 r--s 00000000 08:01 12347 /tmp/my dict dir/sys.dic (deleted)
+7f0006246000-7f0006248000 r--s 00000000 08:01 12348 /tmp/my dict dir/matrix.bin
+malformed line
+";
+        let ranges =
+            super::parse_proc_maps_readonly_ranges(maps, Path::new("/tmp/my dict dir/sys.dic"));
+        assert_eq!(
+            ranges,
+            vec![
+                (0x7f00_0000_1000, 0x7f00_0624_1000),
+                (0x7f00_0624_2000, 0x7f00_0624_5000),
+            ],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn load_applies_madv_random_to_sys_dic() {
+        // Copy dictionary files into an isolated directory so parallel tests using
+        // `OPEN_JTALK_DIC_DIR` cannot interfere with `/proc/self/smaps` assertions.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(OPEN_JTALK_DIC_DIR).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let dst_path = tmp_dir.path().join(entry.file_name());
+            std::fs::copy(&src_path, &dst_path).unwrap();
+        }
+        let dict_dir = camino::Utf8PathBuf::try_from(tmp_dir.path().to_path_buf()).unwrap();
+        let target = std::fs::canonicalize(tmp_dir.path().join("sys.dic")).unwrap();
+        let file_len = usize::try_from(std::fs::metadata(&target).unwrap().len()).unwrap();
+
+        let open_jtalk = super::nonblocking::OpenJtalk::new(&dict_dir).await.unwrap();
+        let _ = open_jtalk
+            .0
+            .extract_fullcontext("こんにちは、ヒホです。")
+            .unwrap();
+
+        // First assert that `Inner::load_resources` already applied `MADV_RANDOM` on load.
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let mut in_sys_dic = false;
+            let mut found_rr = false;
+            for line in smaps.lines() {
+                let is_vma_header = line
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|tok| tok.contains('-') && !tok.ends_with(':'));
+                if is_vma_header {
+                    in_sys_dic = !super::parse_proc_maps_readonly_ranges(line, &target).is_empty();
+                } else if in_sys_dic
+                    && let Some(flags) = line.strip_prefix("VmFlags:")
+                    && flags.split_whitespace().any(|flag| flag == "rr")
+                {
+                    found_rr = true;
+                    break;
+                }
+            }
+            assert!(
+                found_rr,
+                "expected VmFlags for {} to contain `rr` (MADV_RANDOM) after load",
+                target.display()
+            );
+        }
+
+        let advised = super::advise_openjtalk_dict_random(&dict_dir);
+        assert!(
+            advised >= file_len,
+            "expected advised bytes ({advised}) >= sys.dic length ({file_len})"
         );
     }
 }

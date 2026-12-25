@@ -174,7 +174,7 @@ jobs:
 
           NOTES_FILE="dist/release-notes.md"
           {
-            echo "Low-memory & low-CPU fork build of \`VOICEVOX/voicevox_core\` for Linux x64 (100% C ABI compatible with \`0.17.1\`, glibc >= 2.36)."
+            echo "Low-memory & low-CPU fork build of \`VOICEVOX/voicevox_core\` for Linux x64 (100% C ABI compatible with \`0.17.1\`, glibc >= 2.36, \`x86-64-v3\` AVX2/FMA)."
             echo ""
             echo "### What's Changed"
             if [[ -n "${PREV_TAG}" ]]; then

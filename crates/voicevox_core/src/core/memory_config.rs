@@ -23,6 +23,17 @@ pub(crate) enum OrtArenaMode {
     Default,
 }
 
+/// ONNX Runtime graph optimization level for sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrtOptLevel {
+    /// Basic semantics-preserving optimizations (`ORT_ENABLE_BASIC`).
+    Level1,
+    /// Extended node fusions such as Conv+Activation (`ORT_ENABLE_EXTENDED`).
+    Level2,
+    /// Layout optimizations (`ORT_ENABLE_LAYOUT`).
+    Level3,
+}
+
 /// Resolved fork memory configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MemoryConfig {
@@ -38,6 +49,8 @@ pub(crate) struct MemoryConfig {
     pub(crate) mmap_vvm: bool,
     pub(crate) ort_mem_pattern: bool,
     pub(crate) ort_flush_to_zero: bool,
+    pub(crate) ort_opt_level: OrtOptLevel,
+    pub(crate) jtalk_madv_random: bool,
 }
 
 impl Default for MemoryConfig {
@@ -55,6 +68,8 @@ impl Default for MemoryConfig {
             mmap_vvm: true,
             ort_mem_pattern: true,
             ort_flush_to_zero: true,
+            ort_opt_level: OrtOptLevel::Level1,
+            jtalk_madv_random: true,
         }
     }
 }
@@ -78,6 +93,20 @@ impl MemoryConfig {
     /// Returns whether x86/ARM denormal flush-to-zero should be enabled on ORT CPU threads.
     pub(crate) const fn should_flush_to_zero(&self) -> bool {
         self.ort_flush_to_zero && !matches!(self.ort_arena, OrtArenaMode::Default)
+    }
+
+    /// Returns the effective ONNX Runtime graph optimization level.
+    ///
+    /// Defaults to `Level1` (`ORT_ENABLE_BASIC`) across all profiles because `0.vvm`
+    /// benchmarks show no CPU/TTFB gain from `Level2` to offset its extra session-load work,
+    /// while allowing explicit opt-in via `VV_CORE_ORT_OPT_LEVEL=2|3`.
+    pub(crate) const fn effective_ort_opt_level(&self) -> OrtOptLevel {
+        self.ort_opt_level
+    }
+
+    /// Returns whether Open JTalk's `sys.dic` mapping should be advised with `MADV_RANDOM`.
+    pub(crate) const fn should_advise_jtalk_random(&self) -> bool {
+        self.jtalk_madv_random && !matches!(self.ort_arena, OrtArenaMode::Default)
     }
 
     fn from_lookup<F>(lookup: F) -> Self
@@ -134,6 +163,14 @@ impl MemoryConfig {
                 .as_deref()
                 .and_then(parse_bool)
                 .unwrap_or(defaults.ort_flush_to_zero),
+            ort_opt_level: lookup("VV_CORE_ORT_OPT_LEVEL")
+                .as_deref()
+                .and_then(parse_opt_level)
+                .unwrap_or(defaults.ort_opt_level),
+            jtalk_madv_random: lookup("VV_CORE_JTALK_MADV_RANDOM")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.jtalk_madv_random),
         }
     }
 }
@@ -143,6 +180,15 @@ fn parse_arena_mode(raw: &str) -> Option<OrtArenaMode> {
         "disabled" | "off" | "none" => Some(OrtArenaMode::Disabled),
         "shared" | "env" => Some(OrtArenaMode::Shared),
         "default" | "upstream" => Some(OrtArenaMode::Default),
+        _ => None,
+    }
+}
+
+fn parse_opt_level(raw: &str) -> Option<OrtOptLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "basic" | "level1" => Some(OrtOptLevel::Level1),
+        "2" | "extended" | "level2" => Some(OrtOptLevel::Level2),
+        "3" | "layout" | "level3" => Some(OrtOptLevel::Level3),
         _ => None,
     }
 }
@@ -159,7 +205,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{DEFAULT_DECODE_CHUNK_FRAMES, MemoryConfig, OrtArenaMode};
+    use super::{DEFAULT_DECODE_CHUNK_FRAMES, MemoryConfig, OrtArenaMode, OrtOptLevel};
 
     #[test]
     fn defaults_match_low_memory_profile() {
@@ -178,6 +224,10 @@ mod tests {
         assert!(cfg.ort_mem_pattern);
         assert!(cfg.ort_flush_to_zero);
         assert!(cfg.should_flush_to_zero());
+        assert_eq!(cfg.ort_opt_level, OrtOptLevel::Level1);
+        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
+        assert!(cfg.jtalk_madv_random);
+        assert!(cfg.should_advise_jtalk_random());
     }
 
     #[test]
@@ -195,6 +245,8 @@ mod tests {
             ("VV_CORE_MMAP_VVM", "false"),
             ("VV_CORE_ORT_MEM_PATTERN", "false"),
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "0"),
+            ("VV_CORE_ORT_OPT_LEVEL", "2"),
+            ("VV_CORE_JTALK_MADV_RANDOM", "false"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.ort_arena, OrtArenaMode::Shared);
@@ -211,18 +263,37 @@ mod tests {
         assert!(!cfg.ort_mem_pattern);
         assert!(!cfg.ort_flush_to_zero);
         assert!(!cfg.should_flush_to_zero());
+        assert_eq!(cfg.ort_opt_level, OrtOptLevel::Level2);
+        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level2);
+        assert!(!cfg.jtalk_madv_random);
+        assert!(!cfg.should_advise_jtalk_random());
 
         let zero_chunk = HashMap::from([
             ("VV_CORE_ORT_ARENA", "default"),
             ("VV_CORE_DECODE_CHUNK_FRAMES", "0"),
             ("VV_CORE_PURGE_ALLOCATOR", "true"),
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "true"),
+            ("VV_CORE_JTALK_MADV_RANDOM", "true"),
         ]);
         let upstream_like =
             MemoryConfig::from_lookup(|k| zero_chunk.get(k).map(|v| (*v).to_owned()));
         assert_eq!(upstream_like.decode_chunk_frames, 0);
         assert!(!upstream_like.should_purge_allocator());
         assert!(!upstream_like.should_flush_to_zero());
+        assert_eq!(upstream_like.effective_ort_opt_level(), OrtOptLevel::Level1);
+        assert!(!upstream_like.should_advise_jtalk_random());
+
+        let upstream_explicit_opt = HashMap::from([
+            ("VV_CORE_ORT_ARENA", "default"),
+            ("VV_CORE_ORT_OPT_LEVEL", "extended"),
+        ]);
+        let upstream_l2 =
+            MemoryConfig::from_lookup(|k| upstream_explicit_opt.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(upstream_l2.effective_ort_opt_level(), OrtOptLevel::Level2);
+
+        let level3_map = HashMap::from([("VV_CORE_ORT_OPT_LEVEL", "3")]);
+        let level3 = MemoryConfig::from_lookup(|k| level3_map.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(level3.effective_ort_opt_level(), OrtOptLevel::Level3);
 
         let invalid = HashMap::from([
             ("VV_CORE_ORT_ARENA", "bogus"),
@@ -234,6 +305,8 @@ mod tests {
             ("VV_CORE_MMAP_VVM", "dunno"),
             ("VV_CORE_ORT_MEM_PATTERN", "dunno"),
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "dunno"),
+            ("VV_CORE_ORT_OPT_LEVEL", "99"),
+            ("VV_CORE_JTALK_MADV_RANDOM", "dunno"),
         ]);
         let fallback = MemoryConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_owned()));
         assert_eq!(fallback, MemoryConfig::default());

@@ -181,7 +181,11 @@ impl<R: InferenceRuntime> Status<R> {
     }
 
     pub(crate) fn unload_model(&self, voice_model_id: VoiceModelId) -> crate::Result<()> {
-        self.loaded_models.lock().unwrap().remove(voice_model_id)
+        // Drop the removed model outside `loaded_models` so shared-arena recycling never
+        // blocks concurrent `metas()` / `inferer()` readers while waiting on session creation.
+        let removed = self.loaded_models.lock().unwrap().remove(voice_model_id)?;
+        drop(removed);
+        Ok(())
     }
 
     pub(crate) fn metas(&self) -> VoiceModelMeta {
@@ -379,11 +383,10 @@ impl<R: InferenceRuntime> LoadedModels<R> {
         }
     }
 
-    fn remove(&mut self, model_id: VoiceModelId) -> crate::Result<()> {
-        if self.0.shift_remove(&model_id).is_none() {
-            return Err(ErrorRepr::ModelNotFound { model_id }.into());
-        }
-        Ok(())
+    fn remove(&mut self, model_id: VoiceModelId) -> crate::Result<LoadedModel<R>> {
+        self.0
+            .shift_remove(&model_id)
+            .ok_or_else(|| ErrorRepr::ModelNotFound { model_id }.into())
     }
 
     fn characters(&self) -> impl Iterator<Item = &CharacterMeta> + Clone {

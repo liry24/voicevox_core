@@ -111,7 +111,8 @@ run_case "upstream_default" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=false \
   VV_CORE_ORT_OPT_LEVEL=1 \
-  VV_CORE_JTALK_MADV_RANDOM=false
+  VV_CORE_JTALK_MADV_RANDOM=false \
+  VV_CORE_CONCURRENT_SESSIONS=false
 
 run_case "fork_disabled" \
   VV_CORE_ORT_ARENA=disabled \
@@ -127,7 +128,8 @@ run_case "fork_disabled" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=true \
   VV_CORE_ORT_OPT_LEVEL=1 \
-  VV_CORE_JTALK_MADV_RANDOM=true
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=false
 
 run_case "fork_disabled_no_prepack" \
   VV_CORE_ORT_ARENA=disabled \
@@ -143,7 +145,8 @@ run_case "fork_disabled_no_prepack" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=true \
   VV_CORE_ORT_OPT_LEVEL=1 \
-  VV_CORE_JTALK_MADV_RANDOM=true
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=false
 
 run_case "fork_shared" \
   VV_CORE_ORT_ARENA=shared \
@@ -159,7 +162,8 @@ run_case "fork_shared" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=true \
   VV_CORE_ORT_OPT_LEVEL=1 \
-  VV_CORE_JTALK_MADV_RANDOM=true
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=false
 
 run_case "fork_disabled_l2" \
   VV_CORE_ORT_ARENA=disabled \
@@ -175,7 +179,8 @@ run_case "fork_disabled_l2" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=true \
   VV_CORE_ORT_OPT_LEVEL=2 \
-  VV_CORE_JTALK_MADV_RANDOM=true
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=false
 
 run_case "fork_shared_l2" \
   VV_CORE_ORT_ARENA=shared \
@@ -191,7 +196,25 @@ run_case "fork_shared_l2" \
   VV_CORE_ORT_MEM_PATTERN=true \
   VV_CORE_ORT_FLUSH_TO_ZERO=true \
   VV_CORE_ORT_OPT_LEVEL=2 \
-  VV_CORE_JTALK_MADV_RANDOM=true
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=false
+
+run_case "fork_shared_l3_concurrent" \
+  VV_CORE_ORT_ARENA=shared \
+  VV_CORE_ARENA_SHRINK=true \
+  VV_CORE_GLOBAL_THREADS=0 \
+  VV_CORE_TALK_ONLY=true \
+  VV_CORE_LAZY_JTALK=true \
+  VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+  VV_CORE_DECODE_CHUNK_FRAMES=250 \
+  VV_CORE_ORT_DISABLE_PREPACKING=false \
+  VV_CORE_PURGE_ALLOCATOR=true \
+  VV_CORE_MMAP_VVM=true \
+  VV_CORE_ORT_MEM_PATTERN=true \
+  VV_CORE_ORT_FLUSH_TO_ZERO=true \
+  VV_CORE_ORT_OPT_LEVEL=3 \
+  VV_CORE_JTALK_MADV_RANDOM=true \
+  VV_CORE_CONCURRENT_SESSIONS=true
 
 echo "==> Verifying PCM parity vs upstream_default"
 PARITY_LOG="${TEST_DIR}/parity.log"
@@ -213,6 +236,7 @@ for name in (
     "fork_shared",
     "fork_disabled_l2",
     "fork_shared_l2",
+    "fork_shared_l3_concurrent",
 ):
     p, s = read_pcm(f"/tmp/vvtest/{name}.wav")
     assert p[:3] == base_p[:3], f"{name} wav format mismatch: {p} vs {base_p}"
@@ -221,7 +245,7 @@ for name in (
     max_diff = max(diffs)
     mean_diff = sum(diffs) / len(diffs)
     print(f"PCM_PARITY_SHORT mode={name} samples={len(s)} max_abs_diff={max_diff} mean_abs_diff={mean_diff:.4f}")
-    if name in ("fork_disabled_l2", "fork_shared_l2"):
+    if name in ("fork_disabled_l2", "fork_shared_l2", "fork_shared_l3_concurrent"):
         assert max_diff <= 64 and mean_diff < 1.0, (
             f"{name} short PCM diff too large: max={max_diff} mean={mean_diff:.4f}"
         )
@@ -235,7 +259,12 @@ for name in (
     lmax = max(ldiffs)
     lmean = sum(ldiffs) / len(ldiffs)
     print(f"PCM_PARITY_LONG mode={name} samples={len(ls)} max_abs_diff={lmax} mean_abs_diff={lmean:.4f}")
-    if name in ("fork_disabled_no_prepack", "fork_disabled_l2", "fork_shared_l2"):
+    if name in (
+        "fork_disabled_no_prepack",
+        "fork_disabled_l2",
+        "fork_shared_l2",
+        "fork_shared_l3_concurrent",
+    ):
         assert lmax <= 64 and lmean < 1.0, f"{name} long PCM diff too large: max={lmax} mean={lmean:.4f}"
     else:
         assert lmax <= 16, f"{name} long PCM diff too large: {lmax}"
@@ -276,6 +305,7 @@ mode_order = (
     "fork_shared",
     "fork_disabled_l2",
     "fork_shared_l2",
+    "fork_shared_l3_concurrent",
 )
 
 print("| Mode | Load HWM | Peak HWM (1-slot) | Peak HWM (2-slot) | Post-Unload RSS (imm) | Load Wall | Long CPU | Stream TTFB |")

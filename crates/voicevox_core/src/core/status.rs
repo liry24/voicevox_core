@@ -153,11 +153,19 @@ impl<R: InferenceRuntime> Status<R> {
         session_sets_with_inner_ids: InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>,
         on_existing: OnExistingVoiceModelId,
     ) -> crate::Result<()> {
-        self.loaded_models.lock().unwrap().insert(
+        // Drop any replaced or unused session sets outside `loaded_models` so ORT session
+        // destruction (and shared-arena recycling) never blocks concurrent `metas()` / `inferer()`.
+        let mut pending_sessions = Some(session_sets_with_inner_ids);
+        let mut replaced_model = None;
+        let res = self.loaded_models.lock().unwrap().insert(
             model_header,
-            session_sets_with_inner_ids,
+            &mut pending_sessions,
             on_existing,
-        )
+            &mut replaced_model,
+        );
+        drop(replaced_model);
+        drop(pending_sessions);
+        res
     }
 
     #[cfg(test)]
@@ -354,16 +362,13 @@ impl<R: InferenceRuntime> LoadedModels<R> {
     fn insert(
         &mut self,
         model_header: &VoiceModelHeader,
-        session_sets_with_inner_ids: InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>,
+        pending_sessions: &mut Option<InferenceDomainMap<SessionSetsWithInnerVoiceIdsByDomain<R>>>,
         on_existing: OnExistingVoiceModelId,
+        replaced_model: &mut Option<LoadedModel<R>>,
     ) -> crate::Result<()> {
         self.ensure_acceptable(model_header, on_existing)?;
 
         let entry = self.0.entry(model_header.manifest.id);
-        let model = LoadedModel {
-            metas: model_header.metas.clone(),
-            session_sets_with_inner_ids,
-        };
 
         match entry {
             indexmap::map::Entry::Occupied(mut entry) => match on_existing {
@@ -371,12 +376,24 @@ impl<R: InferenceRuntime> LoadedModels<R> {
                     unreachable!("should have been rejected by `ensure_acceptable`");
                 }
                 OnExistingVoiceModelId::Reload => {
-                    entry.insert(model);
+                    let model = LoadedModel {
+                        metas: model_header.metas.clone(),
+                        session_sets_with_inner_ids: pending_sessions
+                            .take()
+                            .expect("pending_sessions should be present"),
+                    };
+                    *replaced_model = Some(entry.insert(model));
                     Ok(())
                 }
                 OnExistingVoiceModelId::Skip => Ok(()),
             },
             indexmap::map::Entry::Vacant(entry) => {
+                let model = LoadedModel {
+                    metas: model_header.metas.clone(),
+                    session_sets_with_inner_ids: pending_sessions
+                        .take()
+                        .expect("pending_sessions should be present"),
+                };
                 entry.insert(model);
                 Ok(())
             }

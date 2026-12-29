@@ -31,9 +31,21 @@ pub(super) trait FullcontextExtractor {
     fn extract_fullcontext(&self, text: &str) -> anyhow::Result<Vec<String>>;
 }
 
+struct InnerState {
+    resources: Option<Resources>,
+    user_dict_words: Option<String>,
+}
+
+impl Debug for InnerState {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("InnerState")
+            .field("resources", &self.resources)
+            .finish_non_exhaustive()
+    }
+}
+
 struct Inner {
-    resources: std::sync::Mutex<Option<Resources>>,
-    user_dict_words: std::sync::Mutex<Option<String>>,
+    state: std::sync::Mutex<InnerState>,
     dict_dir: Utf8PathBuf,
 }
 
@@ -52,8 +64,10 @@ impl Inner {
         };
 
         Ok(Self {
-            resources: Mutex::new(resources),
-            user_dict_words: Mutex::new(None),
+            state: Mutex::new(InnerState {
+                resources,
+                user_dict_words: None,
+            }),
             dict_dir,
         })
     }
@@ -132,31 +146,37 @@ impl Inner {
         } else {
             Some(words.to_owned())
         };
-        *self.user_dict_words.lock().unwrap() = stored;
 
-        let mut guard = self.resources.lock().unwrap();
-        let Some(Resources { mecab, .. }) = guard.as_mut() else {
-            return Ok(());
-        };
-
-        // 空の辞書を読み込もうとするとクラッシュするのでユーザー辞書なしでロード
-        if words.is_empty() {
-            mecab
-                .load_with_userdic(self.dict_dir.as_ref(), None)
-                .context("辞書を読み込めませんでした。")
-                .map_err(ErrorRepr::UseUserDict)?;
-            let _ = advise_openjtalk_dict_random(&self.dict_dir);
-            Ok(())
-        } else {
-            Self::compile_and_load_userdic(&self.dict_dir, mecab, words)
+        let mut state = self.state.lock().unwrap();
+        if let Some(Resources { mecab, .. }) = state.resources.as_mut() {
+            // `Mecab_load_with_userdic` calls `Mecab_clear` before attempting to open the
+            // dictionary. Load into a fresh `Mecab` instance and swap only on success so a
+            // failed update never leaves the active `Mecab` cleared/unusable.
+            let mut next_mecab: ManagedResource<Mecab> = ManagedResource::initialize();
+            // 空の辞書を読み込もうとするとクラッシュするのでユーザー辞書なしでロード
+            if words.is_empty() {
+                next_mecab
+                    .load_with_userdic(self.dict_dir.as_ref(), None)
+                    .context("辞書を読み込めませんでした。")
+                    .map_err(ErrorRepr::UseUserDict)?;
+                let _ = advise_openjtalk_dict_random(&self.dict_dir);
+            } else {
+                Self::compile_and_load_userdic(&self.dict_dir, &mut next_mecab, words)?;
+            }
+            *mecab = next_mecab;
         }
+        // Commit `user_dict_words` only after active MeCab reload succeeds (or while unloaded)
+        // under the same mutex so concurrent updates cannot diverge and failed loads cannot poison
+        // subsequent lazy reloads.
+        state.user_dict_words = stored;
+        Ok(())
     }
 
     fn purge_resources(&self) {
-        let mut guard = self.resources.lock().unwrap();
-        if guard.take().is_some() {
+        let mut state = self.state.lock().unwrap();
+        if state.resources.take().is_some() {
             // `Resources` (and MeCab's `MAP_SHARED` dictionary mappings) have now been unmapped.
-            // Advise the kernel while still holding `resources` so a concurrent reload cannot race
+            // Advise the kernel while still holding `state` so a concurrent reload cannot race
             // with page-cache eviction.
             evict_openjtalk_dict_page_cache(&self.dict_dir);
         }
@@ -164,14 +184,14 @@ impl Inner {
 
     #[cfg(test)]
     fn is_loaded(&self) -> bool {
-        self.resources.lock().unwrap().is_some()
+        self.state.lock().unwrap().resources.is_some()
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Ok(resources) = self.resources.get_mut()
-            && resources.take().is_some()
+        if let Ok(state) = self.state.get_mut()
+            && state.resources.take().is_some()
         {
             evict_openjtalk_dict_page_cache(&self.dict_dir);
         }
@@ -296,17 +316,16 @@ fn evict_openjtalk_dict_page_cache(_dict_dir: &Utf8Path) {}
 
 impl FullcontextExtractor for Inner {
     fn extract_fullcontext(&self, text: &str) -> anyhow::Result<Vec<String>> {
-        let mut guard = self.resources.lock().unwrap();
-        if guard.is_none() {
-            let user_dict_words = self.user_dict_words.lock().unwrap().clone();
-            let loaded = Self::load_resources(&self.dict_dir, user_dict_words.as_deref())?;
-            *guard = Some(loaded);
+        let mut state = self.state.lock().unwrap();
+        if state.resources.is_none() {
+            let loaded = Self::load_resources(&self.dict_dir, state.user_dict_words.as_deref())?;
+            state.resources = Some(loaded);
         }
         let Resources {
             mecab,
             njd,
             jpcommon,
-        } = guard.as_mut().expect("resources initialized");
+        } = state.resources.as_mut().expect("resources initialized");
 
         jpcommon.refresh();
         njd.refresh();
@@ -435,13 +454,9 @@ pub(crate) mod blocking {
     impl Debug for self::OpenJtalk {
         fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
             let Self(inner) = self;
-            let Inner {
-                resources,
-                user_dict_words: _,
-                dict_dir,
-            } = &**inner;
+            let Inner { state, dict_dir } = &**inner;
             fmt.debug_struct("OpenJtalk")
-                .field("resources", resources)
+                .field("state", state)
                 .field("dict_dir", dict_dir)
                 .finish()
         }
@@ -826,5 +841,62 @@ malformed line
             advised >= file_len,
             "expected advised bytes ({advised}) >= sys.dic length ({file_len})"
         );
+    }
+
+    #[tokio::test]
+    async fn use_user_dict_error_preserves_prior_user_dict_across_purge() {
+        // Isolate dictionary files in a temp dir so we can induce a deterministic
+        // `load_with_userdic` failure without triggering `mecab_dict_index` C++ abort.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(OPEN_JTALK_DIC_DIR).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            if src_path.is_file() {
+                std::fs::copy(&src_path, tmp_dir.path().join(entry.file_name())).unwrap();
+            }
+        }
+        let dict_dir = camino::Utf8PathBuf::try_from(tmp_dir.path().to_path_buf()).unwrap();
+        let open_jtalk = super::nonblocking::OpenJtalk::new(&dict_dir).await.unwrap();
+
+        let without_user_dict = open_jtalk.0.extract_fullcontext("テスト語").unwrap();
+        assert!(open_jtalk.0.0.is_loaded());
+
+        // Install a valid user dictionary entry and confirm it changes pronunciation.
+        let dict = crate::blocking::UserDict::new();
+        dict.add_word(
+            crate::UserDictWord::builder()
+                .word_type(crate::UserDictWordType::ProperNoun)
+                .priority(10u32.try_into().unwrap())
+                .build("テスト語", "カスタムヨミ".to_owned(), 1)
+                .unwrap(),
+        )
+        .unwrap();
+        open_jtalk.0.use_user_dict(&dict).unwrap();
+        let with_user_dict = open_jtalk.0.extract_fullcontext("テスト語").unwrap();
+        assert_ne!(
+            with_user_dict, without_user_dict,
+            "user dict must alter fullcontext labels"
+        );
+
+        // Move `sys.dic` aside so clearing the user dict fails cleanly in `load_with_userdic`.
+        let sys_dic = tmp_dir.path().join("sys.dic");
+        let sys_dic_bak = tmp_dir.path().join("sys.dic.bak");
+        std::fs::rename(&sys_dic, &sys_dic_bak).unwrap();
+        let clear_err = open_jtalk.0.0.use_user_dict("");
+        std::fs::rename(&sys_dic_bak, &sys_dic).unwrap();
+        assert!(
+            clear_err.is_err(),
+            "clearing dict without sys.dic should fail"
+        );
+
+        // 1. Live MeCab must still work immediately WITHOUT requiring `purge_resources()`.
+        let immediately_after_err = open_jtalk.0.extract_fullcontext("テスト語").unwrap();
+        assert_eq!(immediately_after_err, with_user_dict);
+
+        // 2. Purge and reload lazily: the failed clear must not have overwritten `user_dict_words`.
+        open_jtalk.0.0.purge_resources();
+        assert!(!open_jtalk.0.0.is_loaded());
+        let after_reload = open_jtalk.0.extract_fullcontext("テスト語").unwrap();
+        assert_eq!(after_reload, with_user_dict);
     }
 }

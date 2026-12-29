@@ -211,30 +211,17 @@ fn parse_bool(raw: &str) -> Option<bool> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{DEFAULT_DECODE_CHUNK_FRAMES, MemoryConfig, OrtArenaMode, OrtOptLevel};
+    use super::{MemoryConfig, OrtArenaMode, OrtOptLevel};
 
     #[test]
-    fn defaults_match_low_memory_profile() {
+    fn empty_env_uses_defaults_and_enables_low_memory_behaviors() {
         let cfg = MemoryConfig::from_lookup(|_| None);
+        assert_eq!(cfg, MemoryConfig::default());
         assert_eq!(cfg.ort_arena, OrtArenaMode::Disabled);
-        assert!(cfg.arena_shrink);
-        assert_eq!(cfg.global_threads, 2);
-        assert!(cfg.talk_only);
-        assert!(cfg.lazy_jtalk);
-        assert!(cfg.purge_jtalk_on_empty);
-        assert_eq!(cfg.decode_chunk_frames, DEFAULT_DECODE_CHUNK_FRAMES);
-        assert!(!cfg.ort_disable_prepacking);
-        assert!(cfg.purge_allocator);
         assert!(cfg.should_purge_allocator());
-        assert!(cfg.mmap_vvm);
-        assert!(cfg.ort_mem_pattern);
-        assert!(cfg.ort_flush_to_zero);
         assert!(cfg.should_flush_to_zero());
-        assert_eq!(cfg.ort_opt_level, OrtOptLevel::Level1);
-        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
-        assert!(cfg.jtalk_madv_random);
         assert!(cfg.should_advise_jtalk_random());
-        assert!(!cfg.concurrent_sessions);
+        assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
     }
 
     #[test]

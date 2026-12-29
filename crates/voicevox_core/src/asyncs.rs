@@ -29,7 +29,16 @@ pub(crate) trait Async: 'static {
     ///
     /// `io::Error`は素（`i32`相当）のままにしておき、この関数を呼び出す側でfs-err風のメッセージを付
     /// ける。
+    #[cfg(not(unix))]
     async fn open_file_ro(path: impl AsRef<Path>) -> io::Result<Self::RoFile>;
+
+    /// Opens `path` read-only and returns a `dup`ed `std::fs::File` pointing at the same open
+    /// file description. Callers MUST only use the cloned `File` with offset-independent syscalls
+    /// (`fstat`, `pread`, `mmap`, `posix_fadvise`) so the `RoFile`'s seek cursor is never disturbed.
+    #[cfg(unix)]
+    async fn open_file_ro_with_std_clone(
+        path: impl AsRef<Path>,
+    ) -> io::Result<(Self::RoFile, std::sync::Arc<std::fs::File>)>;
 
     async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>>;
 
@@ -61,8 +70,18 @@ impl Async for SingleTasked {
     type Mutex<T: Send + Sync + Unpin> = StdMutex<T>;
     type RoFile = StdFile;
 
+    #[cfg(not(unix))]
     async fn open_file_ro(path: impl AsRef<Path>) -> io::Result<Self::RoFile> {
         std::fs::File::open(path).map(StdFile)
+    }
+
+    #[cfg(unix)]
+    async fn open_file_ro_with_std_clone(
+        path: impl AsRef<Path>,
+    ) -> io::Result<(Self::RoFile, std::sync::Arc<std::fs::File>)> {
+        let file = std::fs::File::open(path)?;
+        let clone = std::sync::Arc::new(file.try_clone()?);
+        Ok((StdFile(file), clone))
     }
 
     async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -133,8 +152,16 @@ impl Async for BlockingThreadPool {
     type Mutex<T: Send + Sync + Unpin> = async_lock::Mutex<T>;
     type RoFile = AsyncRoFile;
 
+    #[cfg(not(unix))]
     async fn open_file_ro(path: impl AsRef<Path>) -> io::Result<Self::RoFile> {
         AsyncRoFile::open(path).await
+    }
+
+    #[cfg(unix)]
+    async fn open_file_ro_with_std_clone(
+        path: impl AsRef<Path>,
+    ) -> io::Result<(Self::RoFile, std::sync::Arc<std::fs::File>)> {
+        AsyncRoFile::open_with_std_clone(path).await
     }
 
     async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -172,6 +199,7 @@ pub(crate) struct AsyncRoFile {
 }
 
 impl AsyncRoFile {
+    #[cfg(not(unix))]
     async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         let unblock = Unblock::new(blocking::unblock(|| std::fs::File::open(path)).await?);
@@ -179,6 +207,26 @@ impl AsyncRoFile {
             unblock,
             real_seek_pos: None,
         })
+    }
+
+    #[cfg(unix)]
+    async fn open_with_std_clone(
+        path: impl AsRef<Path>,
+    ) -> io::Result<(Self, std::sync::Arc<std::fs::File>)> {
+        let path = path.as_ref().to_owned();
+        let (file, clone) = blocking::unblock(move || -> io::Result<_> {
+            let file = std::fs::File::open(path)?;
+            let clone = std::sync::Arc::new(file.try_clone()?);
+            Ok((file, clone))
+        })
+        .await?;
+        Ok((
+            Self {
+                unblock: Unblock::new(file),
+                real_seek_pos: None,
+            },
+            clone,
+        ))
     }
 
     pub(crate) async fn close(self) {

@@ -96,6 +96,11 @@ impl<R> Debug for CachedZipReader<R> {
     }
 }
 
+#[cfg(unix)]
+type MmapFileHandle = Arc<std::fs::File>;
+#[cfg(not(unix))]
+type MmapFileHandle = ();
+
 #[self_referencing]
 pub(crate) struct Inner<A: Async> {
     header: Arc<VoiceModelHeader>,
@@ -105,6 +110,8 @@ pub(crate) struct Inner<A: Async> {
     inference_model_entries: InferenceDomainMap<InferenceModelEntries<'this>>,
 
     zip: A::Mutex<CachedZipReader<A::RoFile>>,
+
+    ro_file: MmapFileHandle,
 }
 
 impl<A: Async> Inner<A> {
@@ -119,9 +126,18 @@ impl<A: Async> Inner<A> {
             source: Some(source),
         };
 
-        let mut zip = A::open_zip(path)
+        #[cfg(unix)]
+        let (mut zip, ro_file) = A::open_zip_with_handle(path)
             .await
             .map_err(|source| error(LoadModelErrorKind::OpenZipFile, source))?;
+
+        #[cfg(not(unix))]
+        let (mut zip, ro_file) = (
+            A::open_zip(path)
+                .await
+                .map_err(|source| error(LoadModelErrorKind::OpenZipFile, source))?,
+            (),
+        );
 
         let indices = zip.entry_indices_by_utf8_filenames();
         let find_entry_index = |filename: &str| {
@@ -189,6 +205,7 @@ impl<A: Async> Inner<A> {
                     })
             },
             zip: CachedZipReader(zip).into(),
+            ro_file,
         }
         .try_build();
 
@@ -286,6 +303,7 @@ impl<A: Async> Inner<A> {
         }
 
         let zip = &mut self.borrow_zip().lock().await.0;
+        let ro_file = self.borrow_ro_file();
 
         type DomainLoadInput<D> = (
             EnumMap<<D as InferenceDomain>::Operation, (usize, ModelFile)>,
@@ -294,13 +312,13 @@ impl<A: Async> Inner<A> {
 
         #[expect(
             clippy::too_many_arguments,
-            reason = "internal domain loader keeps zip, path, and error closures explicit"
+            reason = "internal domain loader keeps zip, file handle, and error closures explicit"
         )]
         async fn load_domain<A, R, D>(
             zip: &mut async_zip::base::read::seek::ZipFileReader<
                 futures_util::io::BufReader<A::RoFile>,
             >,
-            path: &Path,
+            ro_file: &MmapFileHandle,
             mmap_vvm: bool,
             domain: Option<DomainLoadInput<D>>,
             rt: &'static R,
@@ -324,7 +342,7 @@ impl<A: Async> Inner<A> {
                 let opt = options[op];
                 let stored_entry = zip.file().entries().get(index).cloned();
                 if let Some(sess) = try_load_session_from_mmap::<A, R, D>(
-                    path,
+                    ro_file,
                     mmap_vvm,
                     stored_entry,
                     r#type,
@@ -361,7 +379,7 @@ impl<A: Async> Inner<A> {
 
         let talk = load_domain::<A, R, TalkDomain>(
             zip,
-            path,
+            ro_file,
             mmap_vvm,
             talk,
             rt,
@@ -372,7 +390,7 @@ impl<A: Async> Inner<A> {
         .await?;
         let streaming_talk = load_domain::<A, R, StreamingTalkDomain>(
             zip,
-            path,
+            ro_file,
             mmap_vvm,
             streaming_talk,
             rt,
@@ -383,7 +401,7 @@ impl<A: Async> Inner<A> {
         .await?;
         let singing_teacher = load_domain::<A, R, SingingTeacherDomain>(
             zip,
-            path,
+            ro_file,
             mmap_vvm,
             singing_teacher,
             rt,
@@ -394,7 +412,7 @@ impl<A: Async> Inner<A> {
         .await?;
         let frame_decode = load_domain::<A, R, FrameDecodeDomain>(
             zip,
-            path,
+            ro_file,
             mmap_vvm,
             frame_decode,
             rt,
@@ -404,8 +422,14 @@ impl<A: Async> Inner<A> {
         )
         .await?;
 
-        let path_for_evict = path.clone();
-        A::unblock(move || evict_vvm_page_cache(&path_for_evict, mmap_vvm)).await;
+        #[cfg(target_os = "linux")]
+        if !matches!(
+            mem_cfg.ort_arena,
+            super::memory_config::OrtArenaMode::Default
+        ) {
+            let file_for_evict = Arc::clone(ro_file);
+            A::unblock(move || evict_vvm_page_cache(&file_for_evict)).await;
+        }
 
         Ok(InferenceDomainMap {
             talk,
@@ -422,7 +446,7 @@ impl<A: Async> Inner<A> {
     reason = "internal helper forwards session parameters directly into A::unblock"
 )]
 async fn try_load_session_from_mmap<A, R, D>(
-    path: &Path,
+    ro_file: &Arc<std::fs::File>,
     mmap_vvm: bool,
     stored_entry: Option<async_zip::StoredZipEntry>,
     kind: ModelFileType,
@@ -451,9 +475,9 @@ where
         return Ok(None);
     }
 
-    let path = path.to_owned();
+    let file = Arc::clone(ro_file);
     let res = A::unblock(move || {
-        let mapped = try_mmap_stored_entry(&path, &stored_entry)?;
+        let mapped = try_mmap_stored_entry(&file, &stored_entry)?;
         let model_bytes = ModelBytes::new(kind, ModelData::Mapped(mapped));
         Some(InferenceSessionSet::<R, D>::new_single_session(
             rt,
@@ -477,7 +501,7 @@ where
     reason = "matches unix signature so callers require no platform cfg branches"
 )]
 async fn try_load_session_from_mmap<A, R, D>(
-    _path: &Path,
+    _ro_file: &(),
     _mmap_vvm: bool,
     _stored_entry: Option<async_zip::StoredZipEntry>,
     _kind: ModelFileType,
@@ -497,23 +521,16 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn evict_vvm_page_cache(path: &Path, mmap_vvm: bool) {
+fn evict_vvm_page_cache(file: &std::fs::File) {
     use std::os::fd::AsRawFd as _;
 
-    if !mmap_vvm {
-        return;
-    }
-    if let Ok(file) = std::fs::File::open(path) {
-        // SAFETY: `file` is a valid open read-only descriptor; best-effort eviction of clean
-        // page-cache pages belonging to the VVM archive after all sessions have been initialized.
-        unsafe {
-            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-        }
+    // SAFETY: `file` is the already-opened read-only VVM descriptor; best-effort eviction of
+    // clean page-cache pages belonging to the VVM archive after all sessions have initialized
+    // (applies regardless of whether entries were loaded via `mmap` or `read`).
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-fn evict_vvm_page_cache(_path: &Path, _mmap_vvm: bool) {}
 
 impl<A: Async> Inner<A> {
     fn fill_debug_struct_body(&self, mut fmt: fmt::DebugStruct<'_, '_>) -> fmt::Result
@@ -558,6 +575,7 @@ where
 
 #[ext]
 impl<A: Async> A {
+    #[cfg(not(unix))]
     async fn open_zip(
         path: &Path,
     ) -> anyhow::Result<
@@ -569,6 +587,24 @@ impl<A: Async> A {
         })?;
         let zip = async_zip::base::read::seek::ZipFileReader::with_bufreader(zip).await?;
         Ok(zip)
+    }
+
+    #[cfg(unix)]
+    async fn open_zip_with_handle(
+        path: &Path,
+    ) -> anyhow::Result<(
+        async_zip::base::read::seek::ZipFileReader<futures_util::io::BufReader<A::RoFile>>,
+        Arc<std::fs::File>,
+    )> {
+        let (file, ro_handle) =
+            Self::open_file_ro_with_std_clone(path)
+                .await
+                .with_context(|| {
+                    // fs-errのと同じにする
+                    format!("failed to open file `{}`", path.display())
+                })?;
+        let zip = async_zip::base::read::seek::ZipFileReader::with_bufreader(file).await?;
+        Ok((zip, ro_handle))
     }
 }
 
@@ -713,7 +749,7 @@ impl From<Vec<u8>> for ModelData {
 
 #[cfg(unix)]
 pub(crate) struct MappedZipEntry {
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
     map_ptr: std::ptr::NonNull<u8>,
     map_len: usize,
     data_offset_in_map: usize,
@@ -722,7 +758,10 @@ pub(crate) struct MappedZipEntry {
 }
 
 // SAFETY: `MappedZipEntry` holds an immutable `PROT_READ` / `MAP_PRIVATE` virtual memory mapping
-// backed by an owned read-only `std::fs::File`, and unmaps cleanly on `Drop`.
+// backed by an owned read-only `Arc<std::fs::File>`, and unmaps cleanly on `Drop`.
+// Note: callers enabling `VV_CORE_MMAP_VVM=true` must treat VVM archive files as immutable on
+// disk while sessions are being loaded (external truncation/modification of a mapped file can
+// raise `SIGBUS` or violate `&[u8]` immutability under POSIX `mmap` semantics).
 #[cfg(unix)]
 unsafe impl Send for MappedZipEntry {}
 #[cfg(unix)]
@@ -731,8 +770,8 @@ unsafe impl Sync for MappedZipEntry {}
 #[cfg(unix)]
 impl MappedZipEntry {
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: `data_offset_in_map + data_len <= map_len` was verified at construction time,
-        // and the `PROT_READ` `MAP_PRIVATE` mapping remains valid until `Drop`.
+        // SAFETY: `data_offset_in_map + data_len <= map_len <= isize::MAX` was verified at
+        // construction time, and the `PROT_READ` `MAP_PRIVATE` mapping remains valid until `Drop`.
         unsafe {
             std::slice::from_raw_parts(
                 self.map_ptr.as_ptr().add(self.data_offset_in_map),
@@ -771,7 +810,10 @@ impl Drop for MappedZipEntry {
 }
 
 #[cfg(unix)]
-fn try_mmap_stored_entry(path: &Path, entry: &async_zip::StoredZipEntry) -> Option<MappedZipEntry> {
+fn try_mmap_stored_entry(
+    file: &Arc<std::fs::File>,
+    entry: &async_zip::StoredZipEntry,
+) -> Option<MappedZipEntry> {
     use std::os::{fd::AsRawFd as _, unix::fs::FileExt as _};
 
     const LFH_SIGNATURE: u32 = 0x0403_4b50;
@@ -785,8 +827,10 @@ fn try_mmap_stored_entry(path: &Path, entry: &async_zip::StoredZipEntry) -> Opti
         return None;
     }
     let data_len = usize::try_from(size_u64).ok()?;
+    if data_len > isize::MAX as usize {
+        return None;
+    }
 
-    let file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
 
     let header_offset = entry.header_offset();
@@ -826,10 +870,13 @@ fn try_mmap_stored_entry(path: &Path, entry: &async_zip::StoredZipEntry) -> Opti
     let aligned_offset = (data_offset / page_size) * page_size;
     let data_offset_in_map = usize::try_from(data_offset - aligned_offset).ok()?;
     let map_len = data_offset_in_map.checked_add(data_len)?;
+    if map_len > isize::MAX as usize {
+        return None;
+    }
     let mmap_offset = libc::off_t::try_from(aligned_offset).ok()?;
 
-    // SAFETY: valid read-only file descriptor, page-aligned `mmap_offset`, and non-zero `map_len`
-    // bounded by `end_offset <= file_len`.
+    // SAFETY: valid read-only file descriptor from the already-opened VVM inode, page-aligned
+    // `mmap_offset`, and non-zero `map_len <= isize::MAX` bounded by `end_offset <= file_len`.
     let raw_ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -851,7 +898,7 @@ fn try_mmap_stored_entry(path: &Path, entry: &async_zip::StoredZipEntry) -> Opti
 
     let map_ptr = std::ptr::NonNull::new(raw_ptr.cast::<u8>())?;
     Some(MappedZipEntry {
-        file,
+        file: Arc::clone(file),
         map_ptr,
         map_len,
         data_offset_in_map,
@@ -1026,6 +1073,11 @@ pub(crate) mod nonblocking {
                 .into_inner()
                 .close()
                 .await;
+            #[cfg(unix)]
+            {
+                let ro_file = heads.ro_file;
+                blocking::unblock(move || drop(ro_file)).await;
+            }
             (heads.header.manifest.id, heads.header.metas.clone())
         }
 
@@ -1179,26 +1231,28 @@ mod tests {
         .block_on();
         assert_eq!(entries.len(), 3);
 
+        let tmp_file = std::sync::Arc::new(std::fs::File::open(tmp.path()).unwrap());
         assert!(
-            super::try_mmap_stored_entry(tmp.path(), &entries[0]).is_none(),
+            super::try_mmap_stored_entry(&tmp_file, &entries[0]).is_none(),
             "entries smaller than MIN_MMAP_ENTRY_BYTES should fall back to heap read"
         );
 
-        let mapped = super::try_mmap_stored_entry(tmp.path(), &entries[1])
+        let mapped = super::try_mmap_stored_entry(&tmp_file, &entries[1])
             .expect("uncompressed Stored entry >= 16 KiB should be memory-mapped");
         assert_eq!(mapped.as_slice(), stored_payload.as_slice());
         drop(mapped);
 
         assert!(
-            super::try_mmap_stored_entry(tmp.path(), &entries[2]).is_none(),
+            super::try_mmap_stored_entry(&tmp_file, &entries[2]).is_none(),
             "Deflate entry must fall back to async_zip decompression"
         );
 
         let mut truncated = tempfile::NamedTempFile::new().unwrap();
         truncated.write_all(&archive_bytes[..256]).unwrap();
         truncated.flush().unwrap();
+        let truncated_file = std::sync::Arc::new(std::fs::File::open(truncated.path()).unwrap());
         assert!(
-            super::try_mmap_stored_entry(truncated.path(), &entries[1]).is_none(),
+            super::try_mmap_stored_entry(&truncated_file, &entries[1]).is_none(),
             "truncated archive must fall back cleanly instead of mapping past EOF"
         );
     }

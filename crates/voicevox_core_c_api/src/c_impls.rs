@@ -396,6 +396,15 @@ fn purge_allocator_if_enabled() {
 
     match backend {
         PurgeBackend::Jemalloc(mallctl) => unsafe {
+            // Flush calling thread's tcache first so small/medium freed chunks return to arenas
+            // before purging dirty pages back to the OS.
+            let _ = mallctl(
+                c"thread.tcache.flush".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
             let _ = mallctl(
                 c"arena.4096.purge".as_ptr(),
                 std::ptr::null_mut(),

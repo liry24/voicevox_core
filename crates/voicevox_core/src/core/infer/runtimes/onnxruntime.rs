@@ -128,6 +128,7 @@ enum SessionSlot {
     Exclusive(async_lock::Mutex<ort::session::Session>),
     Concurrent {
         sess: ort::session::Session,
+        input_names: Box<[CString]>,
         output_names: Vec<CString>,
     },
 }
@@ -148,11 +149,16 @@ impl TrackedSession {
 
     fn new_concurrent(
         sess: ort::session::Session,
+        input_names: Box<[CString]>,
         output_names: Vec<CString>,
         tracks_shared_arena: bool,
     ) -> Self {
         Self {
-            inner: Some(SessionSlot::Concurrent { sess, output_names }),
+            inner: Some(SessionSlot::Concurrent {
+                sess,
+                input_names,
+                output_names,
+            }),
             tracks_shared_arena,
         }
     }
@@ -598,6 +604,115 @@ type NewSessionResult = (
     Vec<ParamInfo<OutputScalarKind>>,
 );
 
+/// Restores the calling x86/x86_64 OS thread's MXCSR register on drop so ORT's
+/// `session.set_denormal_as_zero` (`std::call_once -> SetDenormalAsZero`) cannot permanently
+/// flip `FTZ`/`DAZ` on a host runtime thread (e.g. Go CGO threads).
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+fn read_mxcsr() -> u32 {
+    let mut csr: u32 = 0;
+    // SAFETY: SSE `stmxcsr` is baseline on x86_64 (and gated by `target_feature = "sse"` on x86)
+    // and writes 4 bytes into the stack slot `csr`.
+    unsafe {
+        std::arch::asm!(
+            "stmxcsr [{}]",
+            in(reg) &mut csr,
+            options(nostack, preserves_flags),
+        );
+    }
+    csr
+}
+
+/// # Safety
+/// `csr` must be a valid MXCSR bit pattern (reserved bits cleared) that restores a Rust/LLVM
+/// compatible floating-point environment on the current thread.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+unsafe fn write_mxcsr(csr: u32) {
+    // SAFETY: Caller guarantees `csr` is a valid MXCSR bit pattern for `ldmxcsr`.
+    unsafe {
+        std::arch::asm!(
+            "ldmxcsr [{}]",
+            in(reg) &csr,
+            options(readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+struct MxcsrGuard(u32);
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+impl MxcsrGuard {
+    fn save() -> Self {
+        Self(read_mxcsr())
+    }
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+impl Drop for MxcsrGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was captured by `read_mxcsr()` on this same thread before ORT ran.
+        unsafe { write_mxcsr(self.0) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+struct MxcsrGuard(u64);
+
+#[cfg(target_arch = "aarch64")]
+impl MxcsrGuard {
+    fn save() -> Self {
+        let fpcr: u64;
+        // SAFETY: reading the thread's own `fpcr` control register has no memory side effects.
+        unsafe {
+            std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+        }
+        Self(fpcr)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for MxcsrGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the exact `fpcr` captured on this thread prior to ORT session creation.
+        unsafe {
+            std::arch::asm!("msr fpcr, {}", in(reg) self.0, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse"),
+    target_arch = "aarch64",
+)))]
+struct MxcsrGuard;
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse"),
+    target_arch = "aarch64",
+)))]
+impl MxcsrGuard {
+    fn save() -> Self {
+        Self
+    }
+}
+
 impl self::blocking::Onnxruntime {
     fn new_session_with_concurrency(
         &self,
@@ -644,7 +759,7 @@ impl self::blocking::Onnxruntime {
         // Scope the shared-arena read lock strictly around session creation and counter update
         // so that `_arena_guard` is always released before `TrackedSession` is constructed
         // (preventing a self-deadlock if a later `?` drops `TrackedSession`).
-        let (raw_sess, output_names, tracks_shared_arena) = {
+        let (raw_sess, cached_names, tracks_shared_arena) = {
             let _arena_guard = use_shared_arena.then(|| {
                 SHARED_ARENA
                     .lifecycle
@@ -656,7 +771,11 @@ impl self::blocking::Onnxruntime {
 
             match options.device {
                 DeviceSpec::Cpu => {
-                    if mem_cfg.should_flush_to_zero() {
+                    // When the global thread pool is active (`global_threads > 0`), ORT worker
+                    // threads already enable FTZ/DAZ via `GlobalThreadPoolOptions::with_flush_to_zero`.
+                    // Only configure per-session FTZ when per-session pools are used, and guard
+                    // the caller thread's MXCSR/FPCR around `commit_from_memory` below.
+                    if mem_cfg.should_flush_to_zero() && mem_cfg.global_threads == 0 {
                         builder = builder
                             .with_flush_to_zero()
                             .map_err(ort::Error::<()>::from)?;
@@ -694,6 +813,10 @@ impl self::blocking::Onnxruntime {
                                 builder = builder
                                     .with_env_allocators()
                                     .map_err(ort::Error::<()>::from)?;
+                            } else {
+                                CPUExecutionProvider::default()
+                                    .with_arena_allocator(false)
+                                    .register(&mut builder)?;
                             }
                         }
                         OrtArenaMode::Default => {}
@@ -714,37 +837,53 @@ impl self::blocking::Onnxruntime {
                 }
             };
 
-            let sess = match model {
-                ModelBytes::Onnx(onnx) => builder.commit_from_memory(onnx),
-                ModelBytes::VvBin(bin) => {
-                    ensure!(
-                        *IS_VOICEVOX_ONNXRUNTIME,
-                        "This ONNX Runtime does not support \"vv-bin\" format \
-                         (note: load/link `voicevox_onnxruntime` instead of ` onnxruntime`)",
-                    );
-                    builder
-                        .with_config_entry("session.use_vv_bin", "1")
-                        .map_err(ort::Error::<()>::from)?
-                        .commit_from_memory(bin)
+            let sess = {
+                let _mxcsr_guard = MxcsrGuard::save();
+                match model {
+                    ModelBytes::Onnx(onnx) => builder.commit_from_memory(onnx),
+                    ModelBytes::VvBin(bin) => {
+                        ensure!(
+                            *IS_VOICEVOX_ONNXRUNTIME,
+                            "This ONNX Runtime does not support \"vv-bin\" format \
+                             (note: load/link `voicevox_onnxruntime` instead of ` onnxruntime`)",
+                        );
+                        builder
+                            .with_config_entry("session.use_vv_bin", "1")
+                            .map_err(ort::Error::<()>::from)?
+                            .commit_from_memory(bin)
+                    }
                 }
             }?;
 
-            // Validate output CStrings before incrementing `live_sessions` so a NUL-byte
+            // Validate input/output CStrings before incrementing `live_sessions` so a NUL-byte
             // error never leaks an unmatched counter increment.
-            let output_names = if use_concurrent {
-                Some(
-                    sess.outputs()
-                        .iter()
-                        .map(|o| {
-                            CString::new(o.name()).with_context(|| {
-                                format!(
-                                    "ONNX output name {:?} contains an interior NUL byte",
-                                    o.name()
-                                )
-                            })
+            let cached_names = if use_concurrent {
+                let input_names = sess
+                    .inputs()
+                    .iter()
+                    .map(|i| {
+                        CString::new(i.name()).with_context(|| {
+                            format!(
+                                "ONNX input name {:?} contains an interior NUL byte",
+                                i.name()
+                            )
                         })
-                        .collect::<anyhow::Result<Vec<_>>>()?,
-                )
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
+                    .into_boxed_slice();
+                let output_names = sess
+                    .outputs()
+                    .iter()
+                    .map(|o| {
+                        CString::new(o.name()).with_context(|| {
+                            format!(
+                                "ONNX output name {:?} contains an interior NUL byte",
+                                o.name()
+                            )
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Some((input_names, output_names))
             } else {
                 None
             };
@@ -753,13 +892,16 @@ impl self::blocking::Onnxruntime {
                 SHARED_ARENA.live_sessions.fetch_add(1, Ordering::AcqRel);
                 SHARED_ARENA.needs_recycle.store(true, Ordering::Release);
             }
-            (sess, output_names, track_shared_arena)
+            (sess, cached_names, track_shared_arena)
         };
 
-        let sess = match output_names {
-            Some(output_names) => {
-                TrackedSession::new_concurrent(raw_sess, output_names, tracks_shared_arena)
-            }
+        let sess = match cached_names {
+            Some((input_names, output_names)) => TrackedSession::new_concurrent(
+                raw_sess,
+                input_names,
+                output_names,
+                tracks_shared_arena,
+            ),
             None => TrackedSession::new_exclusive(raw_sess, tracks_shared_arena),
         };
 
@@ -947,49 +1089,75 @@ fn run_tracked_blocking(
                 extract_outputs(&sess.run(inputs)?)
             }
         }
-        SessionSlot::Concurrent { sess, output_names } => {
-            run_concurrent_blocking(sess, output_names, inputs, run_options_override)
-        }
+        SessionSlot::Concurrent {
+            sess,
+            input_names,
+            output_names,
+        } => run_concurrent_blocking(
+            sess,
+            input_names,
+            output_names,
+            inputs,
+            run_options_override,
+        ),
     }
 }
 
 fn run_concurrent_blocking(
     sess: &ort::session::Session,
+    cached_input_names: &[CString],
     output_names: &[CString],
     inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
     run_options_override: Option<Arc<RunOptions>>,
 ) -> anyhow::Result<Vec<OutputTensor>> {
+    enum InputNameSlot<'a> {
+        Cached(&'a CStr),
+        Fallback(usize),
+    }
+
     let api = ort::api();
-    let input_names_cstr: Vec<CString> = inputs
+    let mut fallback_input_names: Vec<CString> = Vec::new();
+    let mut input_name_slots: Vec<InputNameSlot<'_>> = Vec::with_capacity(inputs.len());
+    for (name, _) in &inputs {
+        if let Some(cstr) = cached_input_names
+            .iter()
+            .find(|cached| cached.as_bytes() == name.as_bytes())
+        {
+            input_name_slots.push(InputNameSlot::Cached(cstr.as_c_str()));
+        } else {
+            let cstr = CString::new(*name).with_context(|| {
+                format!("ONNX input name {name:?} contains an interior NUL byte")
+            })?;
+            let idx = fallback_input_names.len();
+            fallback_input_names.push(cstr);
+            input_name_slots.push(InputNameSlot::Fallback(idx));
+        }
+    }
+    // Materialize raw pointers only after `fallback_input_names` is frozen so no `CString` move
+    // or `Vec` reallocation can invalidate a previously derived `as_ptr()`.
+    let input_name_ptrs: Vec<*const std::ffi::c_char> = input_name_slots
         .iter()
-        .map(|(name, _)| {
-            CString::new(*name)
-                .with_context(|| format!("ONNX input name {name:?} contains an interior NUL byte"))
+        .map(|slot| match *slot {
+            InputNameSlot::Cached(cstr) => cstr.as_ptr(),
+            InputNameSlot::Fallback(idx) => fallback_input_names[idx].as_ptr(),
         })
-        .collect::<anyhow::Result<_>>()?;
-    let input_name_ptrs: Vec<*const std::ffi::c_char> =
-        input_names_cstr.iter().map(|s| s.as_ptr()).collect();
+        .collect();
     let input_value_ptrs: Vec<*const ort::sys::OrtValue> =
         inputs.iter().map(|(_, v)| v.ptr()).collect();
     let output_name_ptrs: Vec<*const std::ffi::c_char> =
         output_names.iter().map(|s| s.as_ptr()).collect();
 
-    // Per-call `RunOptions` keeps concurrent invocations isolated (both for `arena_shrink`
-    // and for cancellable `RunOptionsSetTerminate`). Declared before `out_guard` so outputs
-    // are released before `RunOptions` or `inputs`.
-    let owned_fresh = if run_options_override.is_none() {
-        let mem_cfg = MemoryConfig::get();
-        if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
-            Some(build_fresh_run_options()?)
-        } else {
-            None
-        }
+    // Reuse the immutable process-wide `shared_shrink_run_options()` when no per-call
+    // cancellable `run_options_override` is supplied (avoiding per-slice ORT C API alloc/free).
+    // `OrtApi::Run` takes `const OrtRunOptions*` and never mutates it when `terminate()` is unused.
+    let shared_ro = if run_options_override.is_none() {
+        shared_shrink_run_options()?
     } else {
         None
     };
     let run_options_ptr = run_options_override
         .as_deref()
-        .or(owned_fresh.as_ref())
+        .or(shared_ro)
         .map_or(ptr::null(), |ro| ro.ptr());
 
     struct OrtValuesGuard(Vec<*mut ort::sys::OrtValue>);
@@ -1031,8 +1199,10 @@ fn run_concurrent_blocking(
     // SAFETY: ONNX Runtime `InferenceSession::Run` on `CPUExecutionProvider` is thread-safe
     // for concurrent invocations over immutable session weights. The caller holds
     // `Arc<TrackedSession>` across this call (ensuring `OrtSession*` and any shared CPU arena
-    // outlive both `OrtApi::Run` and `out_guard` drop), while input arrays, `run_options_ptr`,
-    // and `out_guard` are unique to this invocation.
+    // outlive both `OrtApi::Run` and `out_guard` drop); `input_name_ptrs`, `input_value_ptrs`,
+    // and `out_guard` are unique to this call, and `run_options_ptr` points either to a per-call
+    // `RunOptions` or to the immutable process-wide `shared_shrink_run_options()` (never mutated
+    // after `OnceLock` initialization).
     check_ort_status(api, unsafe {
         (api.Run)(
             sess.ptr().cast_mut(),
@@ -2073,5 +2243,52 @@ mod tests {
                 drop(sess);
             });
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mxcsr_guard_restores_on_drop_and_unwind() {
+        const FTZ_BIT: u32 = 1 << 15;
+        const DAZ_BIT: u32 = 1 << 6;
+        const MASK: u32 = FTZ_BIT | DAZ_BIT;
+
+        std::thread::spawn(move || {
+            let original = super::read_mxcsr();
+            let cleared = original & !MASK;
+            // SAFETY: clearing FTZ/DAZ on a dedicated test thread and restoring `original` via
+            // `_outer` restores the standard IEEE-754 floating-point environment.
+            unsafe { super::write_mxcsr(cleared) };
+            let _outer = super::MxcsrGuard(original);
+
+            // 1. Normal scope exit restores saved MXCSR.
+            {
+                let _guard = super::MxcsrGuard::save();
+                // SAFETY: mutates FTZ/DAZ only within `_guard` scope; no FP ops rely on subnormals.
+                unsafe { super::write_mxcsr(cleared | MASK) };
+                assert_eq!(super::read_mxcsr() & MASK, MASK);
+            }
+            assert_eq!(
+                super::read_mxcsr() & MASK,
+                0,
+                "MxcsrGuard must restore MXCSR on normal drop"
+            );
+
+            // 2. Panic unwind also restores saved MXCSR.
+            let panicked = std::panic::catch_unwind(|| {
+                let _guard = super::MxcsrGuard::save();
+                // SAFETY: mutates FTZ/DAZ only within `_guard` scope prior to panic unwind.
+                unsafe { super::write_mxcsr(cleared | MASK) };
+                assert_eq!(super::read_mxcsr() & MASK, MASK);
+                panic!("simulated failure inside commit_from_memory");
+            });
+            assert!(panicked.is_err());
+            assert_eq!(
+                super::read_mxcsr() & MASK,
+                0,
+                "MxcsrGuard must restore MXCSR on panic unwind"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

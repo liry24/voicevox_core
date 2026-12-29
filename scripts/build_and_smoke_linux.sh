@@ -64,8 +64,10 @@ if [[ ! -f "${TEST_DIR}/dict.tar.gz" ]]; then
 fi
 
 if [[ ! -f "${TEST_DIR}/0.vvm" ]]; then
-  curl -fsSL -o "${TEST_DIR}/0.vvm" \
+  curl -fsSL -o "${TEST_DIR}/0.vvm.tmp" \
     "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1/0.vvm"
+  echo "ecd35374d4182cd883cba5040376f7f888cc6ba248b1c2f4cea07cdb34bb1318  ${TEST_DIR}/0.vvm.tmp" | sha256sum -c -
+  mv "${TEST_DIR}/0.vvm.tmp" "${TEST_DIR}/0.vvm"
 fi
 
 ORT_SO="$(find "${TEST_DIR}" -name "libvoicevox_onnxruntime.so*" -type f | head -n 1)"

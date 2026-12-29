@@ -12,7 +12,7 @@
 // ```
 
 use std::{
-    ffi::CStr,
+    ffi::{CStr, CString},
     fmt::{Debug, Display},
     ptr,
     sync::{
@@ -124,20 +124,40 @@ impl SharedArenaState {
 static SHARED_ARENA: SharedArenaState = SharedArenaState::new();
 
 #[derive(Debug)]
+enum SessionSlot {
+    Exclusive(async_lock::Mutex<ort::session::Session>),
+    Concurrent {
+        sess: ort::session::Session,
+        output_names: Vec<CString>,
+    },
+}
+
+#[derive(Debug)]
 pub(crate) struct TrackedSession {
-    inner: Option<async_lock::Mutex<ort::session::Session>>,
+    inner: Option<SessionSlot>,
     tracks_shared_arena: bool,
 }
 
 impl TrackedSession {
-    fn new(sess: ort::session::Session, tracks_shared_arena: bool) -> Self {
+    fn new_exclusive(sess: ort::session::Session, tracks_shared_arena: bool) -> Self {
         Self {
-            inner: Some(async_lock::Mutex::new(sess)),
+            inner: Some(SessionSlot::Exclusive(async_lock::Mutex::new(sess))),
             tracks_shared_arena,
         }
     }
 
-    fn mutex(&self) -> &async_lock::Mutex<ort::session::Session> {
+    fn new_concurrent(
+        sess: ort::session::Session,
+        output_names: Vec<CString>,
+        tracks_shared_arena: bool,
+    ) -> Self {
+        Self {
+            inner: Some(SessionSlot::Concurrent { sess, output_names }),
+            tracks_shared_arena,
+        }
+    }
+
+    fn slot(&self) -> &SessionSlot {
         self.inner
             .as_ref()
             .expect("session is only taken during Drop")
@@ -148,6 +168,9 @@ impl Drop for TrackedSession {
     fn drop(&mut self) {
         // Destroy the underlying `OrtSession` first so its `std::shared_ptr<IAllocator>`
         // reference to the shared CPU BFCArena is released before unregistering the arena.
+        // Because every in-flight inference holds an `Arc<TrackedSession>` and releases all
+        // output `OrtValue*`s before returning, no `OrtApi::Run` call or output tensor can
+        // outlive this drop.
         drop(self.inner.take());
 
         if !self.tracks_shared_arena {
@@ -534,6 +557,54 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         Vec<ParamInfo<InputScalarKind>>,
         Vec<ParamInfo<OutputScalarKind>>,
     )> {
+        self.new_session_with_concurrency(model, options, MemoryConfig::get().concurrent_sessions)
+    }
+
+    fn run_blocking(
+        OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
+    ) -> anyhow::Result<Vec<OutputTensor>> {
+        run_tracked_blocking(&sess, inputs, None)
+    }
+
+    async fn run_async(
+        OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
+        cancellable: bool,
+    ) -> anyhow::Result<Vec<OutputTensor>> {
+        if cancellable {
+            // Route both `Exclusive` and `Concurrent` sessions through `blocking::unblock` with
+            // a shared `Arc<RunOptions>` termination guard instead of `ort::Session::run_async`:
+            // the blocking worker owns `Arc<TrackedSession>`, `inputs`, and `Arc<RunOptions>`
+            // (and holds the `Exclusive` mutex guard when applicable) until `OrtApi::Run`
+            // actually returns, preventing UAF on unload, early mutex unlock, and leaked CStrings
+            // if the future is dropped while pending.
+            let run_options = Arc::new(build_fresh_run_options()?);
+            let mut terminate_guard = TerminateOnDrop::new(Arc::clone(&run_options));
+            let worker_run_options = Arc::clone(&run_options);
+            let result = ::blocking::unblock(move || {
+                run_tracked_blocking(&sess, inputs, Some(worker_run_options))
+            })
+            .await;
+            terminate_guard.disarm();
+            result
+        } else {
+            ::blocking::unblock(move || run_tracked_blocking(&sess, inputs, None)).await
+        }
+    }
+}
+
+type NewSessionResult = (
+    TrackedSession,
+    Vec<ParamInfo<InputScalarKind>>,
+    Vec<ParamInfo<OutputScalarKind>>,
+);
+
+impl self::blocking::Onnxruntime {
+    fn new_session_with_concurrency(
+        &self,
+        model: &ModelBytes,
+        options: InferenceSessionOptions,
+        concurrent_sessions: bool,
+    ) -> anyhow::Result<NewSessionResult> {
         static IS_VOICEVOX_ONNXRUNTIME: LazyLock<bool> =
             LazyLock::new(|| ort::info().starts_with("VOICEVOX ORT Build Info: "));
 
@@ -559,13 +630,21 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                 .map_err(ort::Error::<()>::from)?;
         }
 
+        let use_concurrent = concurrent_sessions && options.device == DeviceSpec::Cpu;
+        if use_concurrent && mem_cfg.global_threads == 0 && options.cpu_num_threads == 0 {
+            warn!(
+                "VV_CORE_CONCURRENT_SESSIONS=true with VV_CORE_GLOBAL_THREADS=0 and \
+                 cpu_num_threads=0 lets each concurrent session use all logical CPU cores; \
+                 set cpu_num_threads explicitly (e.g. 1 or 2) to avoid thread oversubscription"
+            );
+        }
         let use_shared_arena =
             options.device == DeviceSpec::Cpu && mem_cfg.ort_arena == OrtArenaMode::Shared;
 
         // Scope the shared-arena read lock strictly around session creation and counter update
         // so that `_arena_guard` is always released before `TrackedSession` is constructed
         // (preventing a self-deadlock if a later `?` drops `TrackedSession`).
-        let (raw_sess, tracks_shared_arena) = {
+        let (raw_sess, output_names, tracks_shared_arena) = {
             let _arena_guard = use_shared_arena.then(|| {
                 SHARED_ARENA
                     .lifecycle
@@ -582,7 +661,10 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                             .with_flush_to_zero()
                             .map_err(ort::Error::<()>::from)?;
                     }
-                    if mem_cfg.ort_arena != OrtArenaMode::Default || mem_cfg.global_threads > 0 {
+                    if mem_cfg.ort_arena != OrtArenaMode::Default
+                        || mem_cfg.global_threads > 0
+                        || use_concurrent
+                    {
                         builder = builder
                             .with_parallel_execution(false)
                             .map_err(ort::Error::<()>::from)?
@@ -647,198 +729,459 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                 }
             }?;
 
+            // Validate output CStrings before incrementing `live_sessions` so a NUL-byte
+            // error never leaks an unmatched counter increment.
+            let output_names = if use_concurrent {
+                Some(
+                    sess.outputs()
+                        .iter()
+                        .map(|o| {
+                            CString::new(o.name()).with_context(|| {
+                                format!(
+                                    "ONNX output name {:?} contains an interior NUL byte",
+                                    o.name()
+                                )
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                )
+            } else {
+                None
+            };
+
             if track_shared_arena {
                 SHARED_ARENA.live_sessions.fetch_add(1, Ordering::AcqRel);
                 SHARED_ARENA.needs_recycle.store(true, Ordering::Release);
             }
-            (sess, track_shared_arena)
+            (sess, output_names, track_shared_arena)
         };
 
-        let sess = TrackedSession::new(raw_sess, tracks_shared_arena);
+        let sess = match output_names {
+            Some(output_names) => {
+                TrackedSession::new_concurrent(raw_sess, output_names, tracks_shared_arena)
+            }
+            None => TrackedSession::new_exclusive(raw_sess, tracks_shared_arena),
+        };
 
-        let (input_param_infos, output_param_infos) = {
-            let sess_guard = sess.mutex().lock_blocking();
-            let input_param_infos = sess_guard
-                .inputs()
-                .iter()
-                .map(|info| {
-                    let ValueType::Tensor { ty, .. } = info.dtype() else {
-                        bail!(
-                            "unexpected input value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
-                             `ONNX_TYPE_SPARSETENSOR` is supported",
-                            info.name(),
-                        );
-                    };
-
-                    let dt = match ty {
-                        TensorElementType::Float32 => Ok(InputScalarKind::Float32),
-                        TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
-                        TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
-                        TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
-                        TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
-                        TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
-                        TensorElementType::Int64 => Ok(InputScalarKind::Int64),
-                        TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
-                        TensorElementType::Bfloat16 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16")
-                        }
-                        TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
-                        TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
-                        TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
-                        TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
-                        TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
-                        TensorElementType::Complex64 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64")
-                        }
-                        TensorElementType::Complex128 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
-                        }
-                        TensorElementType::Float8E4M3FN => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
-                        }
-                        TensorElementType::Float8E4M3FNUZ => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
-                        }
-                        TensorElementType::Float8E5M2 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
-                        }
-                        TensorElementType::Float8E5M2FNUZ => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
-                        }
-                        TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
-                        TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
-                        TensorElementType::Undefined => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED")
-                        }
-                    }
-                    .map_err(|actual| {
-                        anyhow!(
-                            "unsupported input datatype `{actual}` for `{}`",
-                            info.name(),
-                        )
-                    })?;
-
-                    Ok(ParamInfo {
-                        name: info.name().to_owned().into(),
-                        dt,
-                        ndim: info.dtype().tensor_shape().map(|s| s.len()),
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-
-            let output_param_infos = sess_guard
-                .outputs()
-                .iter()
-                .map(|info| {
-                    let ValueType::Tensor { ty, .. } = info.dtype() else {
-                        bail!(
-                            "unexpected output value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
-                             `ONNX_TYPE_SPARSETENSOR` is supported",
-                            info.name(),
-                        );
-                    };
-
-                    let dt = match ty {
-                        TensorElementType::Float32 => Ok(OutputScalarKind::Float32),
-                        TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
-                        TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
-                        TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
-                        TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
-                        TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
-                        TensorElementType::Int64 => Ok(OutputScalarKind::Int64),
-                        TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
-                        TensorElementType::Bfloat16 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16")
-                        }
-                        TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
-                        TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
-                        TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
-                        TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
-                        TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
-                        TensorElementType::Complex64 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64")
-                        }
-                        TensorElementType::Complex128 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128")
-                        }
-                        TensorElementType::Float8E4M3FN => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
-                        }
-                        TensorElementType::Float8E4M3FNUZ => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
-                        }
-                        TensorElementType::Float8E5M2 => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2")
-                        }
-                        TensorElementType::Float8E5M2FNUZ => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
-                        }
-                        TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
-                        TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
-                        TensorElementType::Undefined => {
-                            Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED")
-                        }
-                    }
-                    .map_err(|actual| {
-                        anyhow!(
-                            "unsupported output datatype `{actual}` for `{}`",
-                            info.name(),
-                        )
-                    })?;
-
-                    Ok(ParamInfo {
-                        name: info.name().to_owned().into(),
-                        dt,
-                        ndim: info.dtype().tensor_shape().map(|s| s.len()),
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-
-            (input_param_infos, output_param_infos)
+        let (input_param_infos, output_param_infos) = match sess.slot() {
+            SessionSlot::Exclusive(mu) => {
+                let sess_guard = mu.lock_blocking();
+                extract_param_infos(&sess_guard)?
+            }
+            SessionSlot::Concurrent { sess, .. } => extract_param_infos(sess)?,
         };
 
         Ok((sess, input_param_infos, output_param_infos))
     }
+}
 
-    fn run_blocking(
-        OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
-    ) -> anyhow::Result<Vec<OutputTensor>> {
-        let mut sess = sess.mutex().lock_blocking();
-        if let Some(run_options) = shared_shrink_run_options()? {
-            extract_outputs(&sess.run_with_options(inputs, run_options)?)
-        } else {
-            extract_outputs(&sess.run(inputs)?)
-        }
-    }
+type SessionParamInfos = (
+    Vec<ParamInfo<InputScalarKind>>,
+    Vec<ParamInfo<OutputScalarKind>>,
+);
 
-    async fn run_async(
-        OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
-        cancellable: bool,
-    ) -> anyhow::Result<Vec<OutputTensor>> {
-        if cancellable {
-            // `run_async` sets the termination flag on `RunOptions` if the future is dropped,
-            // so cancellable runs always use an isolated per-invocation `RunOptions`.
-            let run_options = build_fresh_cancellable_run_options()?;
-            extract_outputs(
-                &sess
-                    .mutex()
-                    .lock()
-                    .await
-                    .run_async(inputs, &run_options)?
-                    .await?,
-            )
-        } else {
-            ::blocking::unblock(move || {
-                let mut sess = sess.mutex().lock_blocking();
-                if let Some(run_options) = shared_shrink_run_options()? {
-                    extract_outputs(&sess.run_with_options(inputs, run_options)?)
-                } else {
-                    extract_outputs(&sess.run(inputs)?)
+fn extract_param_infos(sess: &ort::session::Session) -> anyhow::Result<SessionParamInfos> {
+    let input_param_infos = sess
+        .inputs()
+        .iter()
+        .map(|info| {
+            let ValueType::Tensor { ty, .. } = info.dtype() else {
+                bail!(
+                    "unexpected input value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
+                     `ONNX_TYPE_SPARSETENSOR` is supported",
+                    info.name(),
+                );
+            };
+
+            let dt = match ty {
+                TensorElementType::Float32 => Ok(InputScalarKind::Float32),
+                TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
+                TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
+                TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
+                TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
+                TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
+                TensorElementType::Int64 => Ok(InputScalarKind::Int64),
+                TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
+                TensorElementType::Bfloat16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16"),
+                TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
+                TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
+                TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
+                TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
+                TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
+                TensorElementType::Complex64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64"),
+                TensorElementType::Complex128 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128"),
+                TensorElementType::Float8E4M3FN => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
                 }
+                TensorElementType::Float8E4M3FNUZ => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
+                }
+                TensorElementType::Float8E5M2 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2"),
+                TensorElementType::Float8E5M2FNUZ => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
+                }
+                TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
+                TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
+                TensorElementType::Undefined => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED"),
+            }
+            .map_err(|actual| {
+                anyhow!(
+                    "unsupported input datatype `{actual}` for `{}`",
+                    info.name(),
+                )
+            })?;
+
+            Ok(ParamInfo {
+                name: info.name().to_owned().into(),
+                dt,
+                ndim: info.dtype().tensor_shape().map(|s| s.len()),
             })
-            .await
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    let output_param_infos = sess
+        .outputs()
+        .iter()
+        .map(|info| {
+            let ValueType::Tensor { ty, .. } = info.dtype() else {
+                bail!(
+                    "unexpected output value type for `{}`. currently `ONNX_TYPE_TENSOR` and \
+                             `ONNX_TYPE_SPARSETENSOR` is supported",
+                    info.name(),
+                );
+            };
+
+            let dt = match ty {
+                TensorElementType::Float32 => Ok(OutputScalarKind::Float32),
+                TensorElementType::Uint8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8"),
+                TensorElementType::Int8 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8"),
+                TensorElementType::Uint16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16"),
+                TensorElementType::Int16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16"),
+                TensorElementType::Int32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32"),
+                TensorElementType::Int64 => Ok(OutputScalarKind::Int64),
+                TensorElementType::String => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING"),
+                TensorElementType::Bfloat16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16"),
+                TensorElementType::Float16 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16"),
+                TensorElementType::Float64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE"),
+                TensorElementType::Uint32 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32"),
+                TensorElementType::Uint64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64"),
+                TensorElementType::Bool => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL"),
+                TensorElementType::Complex64 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64"),
+                TensorElementType::Complex128 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128"),
+                TensorElementType::Float8E4M3FN => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN")
+                }
+                TensorElementType::Float8E4M3FNUZ => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ")
+                }
+                TensorElementType::Float8E5M2 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2"),
+                TensorElementType::Float8E5M2FNUZ => {
+                    Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ")
+                }
+                TensorElementType::Uint4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4"),
+                TensorElementType::Int4 => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4"),
+                TensorElementType::Undefined => Err("ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED"),
+            }
+            .map_err(|actual| {
+                anyhow!(
+                    "unsupported output datatype `{actual}` for `{}`",
+                    info.name(),
+                )
+            })?;
+
+            Ok(ParamInfo {
+                name: info.name().to_owned().into(),
+                dt,
+                ndim: info.dtype().tensor_shape().map(|s| s.len()),
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    Ok((input_param_infos, output_param_infos))
+}
+
+/// Signals `OrtApi::RunOptionsSetTerminate` if a cancellable async run is dropped before
+/// completion. Because both this guard and the blocking worker hold an `Arc<RunOptions>`,
+/// `ReleaseRunOptions` cannot execute until both `OrtApi::Run` and this guard have finished.
+struct TerminateOnDrop {
+    run_options: Arc<RunOptions>,
+    disarmed: bool,
+}
+
+impl TerminateOnDrop {
+    fn new(run_options: Arc<RunOptions>) -> Self {
+        Self {
+            run_options,
+            disarmed: false,
         }
     }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TerminateOnDrop {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Err(err) = self.run_options.terminate()
+        {
+            warn!("failed to signal termination for cancellable ORT run: {err:#}");
+        }
+    }
+}
+
+fn run_tracked_blocking(
+    tracked: &TrackedSession,
+    inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
+    run_options_override: Option<Arc<RunOptions>>,
+) -> anyhow::Result<Vec<OutputTensor>> {
+    match tracked.slot() {
+        SessionSlot::Exclusive(mu) => {
+            let mut sess = mu.lock_blocking();
+            if let Some(run_options) = run_options_override.as_deref() {
+                extract_outputs(&sess.run_with_options(inputs, run_options)?)
+            } else if let Some(run_options) = shared_shrink_run_options()? {
+                extract_outputs(&sess.run_with_options(inputs, run_options)?)
+            } else {
+                extract_outputs(&sess.run(inputs)?)
+            }
+        }
+        SessionSlot::Concurrent { sess, output_names } => {
+            run_concurrent_blocking(sess, output_names, inputs, run_options_override)
+        }
+    }
+}
+
+fn run_concurrent_blocking(
+    sess: &ort::session::Session,
+    output_names: &[CString],
+    inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
+    run_options_override: Option<Arc<RunOptions>>,
+) -> anyhow::Result<Vec<OutputTensor>> {
+    let api = ort::api();
+    let input_names_cstr: Vec<CString> = inputs
+        .iter()
+        .map(|(name, _)| {
+            CString::new(*name)
+                .with_context(|| format!("ONNX input name {name:?} contains an interior NUL byte"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let input_name_ptrs: Vec<*const std::ffi::c_char> =
+        input_names_cstr.iter().map(|s| s.as_ptr()).collect();
+    let input_value_ptrs: Vec<*const ort::sys::OrtValue> =
+        inputs.iter().map(|(_, v)| v.ptr()).collect();
+    let output_name_ptrs: Vec<*const std::ffi::c_char> =
+        output_names.iter().map(|s| s.as_ptr()).collect();
+
+    // Per-call `RunOptions` keeps concurrent invocations isolated (both for `arena_shrink`
+    // and for cancellable `RunOptionsSetTerminate`). Declared before `out_guard` so outputs
+    // are released before `RunOptions` or `inputs`.
+    let owned_fresh = if run_options_override.is_none() {
+        let mem_cfg = MemoryConfig::get();
+        if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
+            Some(build_fresh_run_options()?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let run_options_ptr = run_options_override
+        .as_deref()
+        .or(owned_fresh.as_ref())
+        .map_or(ptr::null(), |ro| ro.ptr());
+
+    struct OrtValuesGuard(Vec<*mut ort::sys::OrtValue>);
+    impl Drop for OrtValuesGuard {
+        fn drop(&mut self) {
+            let api = ort::api();
+            for &v in &self.0 {
+                if !v.is_null() {
+                    // SAFETY: owned `OrtValue*` returned by `OrtApi::Run`.
+                    unsafe { (api.ReleaseValue)(v) };
+                }
+            }
+        }
+    }
+
+    let mut out_guard = OrtValuesGuard(vec![ptr::null_mut(); output_names.len()]);
+
+    let input_name_ptr = if input_name_ptrs.is_empty() {
+        ptr::null()
+    } else {
+        input_name_ptrs.as_ptr()
+    };
+    let input_value_ptr = if input_value_ptrs.is_empty() {
+        ptr::null()
+    } else {
+        input_value_ptrs.as_ptr()
+    };
+    let output_name_ptr = if output_name_ptrs.is_empty() {
+        ptr::null()
+    } else {
+        output_name_ptrs.as_ptr()
+    };
+    let output_values_ptr = if out_guard.0.is_empty() {
+        ptr::null_mut()
+    } else {
+        out_guard.0.as_mut_ptr()
+    };
+
+    // SAFETY: ONNX Runtime `InferenceSession::Run` on `CPUExecutionProvider` is thread-safe
+    // for concurrent invocations over immutable session weights. The caller holds
+    // `Arc<TrackedSession>` across this call (ensuring `OrtSession*` and any shared CPU arena
+    // outlive both `OrtApi::Run` and `out_guard` drop), while input arrays, `run_options_ptr`,
+    // and `out_guard` are unique to this invocation.
+    check_ort_status(api, unsafe {
+        (api.Run)(
+            sess.ptr().cast_mut(),
+            run_options_ptr,
+            input_name_ptr,
+            input_value_ptr,
+            input_value_ptrs.len(),
+            output_name_ptr,
+            output_name_ptrs.len(),
+            output_values_ptr,
+        )
+    })?;
+
+    struct TensorInfoGuard(*mut ort::sys::OrtTensorTypeAndShapeInfo);
+    impl Drop for TensorInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned `OrtTensorTypeAndShapeInfo*`.
+                unsafe { (ort::api().ReleaseTensorTypeAndShapeInfo)(self.0) };
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(out_guard.0.len());
+    for &val_ptr in &out_guard.0 {
+        ensure!(!val_ptr.is_null(), "ORT returned null output OrtValue");
+
+        let mut is_tensor: std::ffi::c_int = 0;
+        // SAFETY: `val_ptr` is a valid non-null `OrtValue*` owned by `out_guard`.
+        check_ort_status(api, unsafe { (api.IsTensor)(val_ptr, &mut is_tensor) })?;
+        ensure!(
+            is_tensor != 0,
+            "unexpected output. currently `ONNX_TYPE_TENSOR` is supported",
+        );
+
+        let mut info_ptr = ptr::null_mut();
+        // SAFETY: `val_ptr` has been verified as a tensor `OrtValue*`.
+        check_ort_status(api, unsafe {
+            (api.GetTensorTypeAndShape)(val_ptr, &mut info_ptr)
+        })?;
+        ensure!(
+            !info_ptr.is_null(),
+            "ORT returned null OrtTensorTypeAndShapeInfo",
+        );
+        let info_guard = TensorInfoGuard(info_ptr);
+
+        let mut elem_type =
+            ort::sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+        // SAFETY: `info_guard.0` is a valid non-null `OrtTensorTypeAndShapeInfo*`.
+        check_ort_status(api, unsafe {
+            (api.GetTensorElementType)(info_guard.0, &mut elem_type)
+        })?;
+
+        let mut ndim: usize = 0;
+        // SAFETY: `info_guard.0` is a valid non-null `OrtTensorTypeAndShapeInfo*`.
+        check_ort_status(api, unsafe {
+            (api.GetDimensionsCount)(info_guard.0, &mut ndim)
+        })?;
+
+        let mut dims_i64 = vec![0i64; ndim];
+        if ndim > 0 {
+            // SAFETY: `dims_i64` has length `ndim` matching `GetDimensionsCount`.
+            check_ort_status(api, unsafe {
+                (api.GetDimensions)(info_guard.0, dims_i64.as_mut_ptr(), ndim)
+            })?;
+        }
+        let shape: Vec<usize> = dims_i64
+            .iter()
+            .map(|&d| usize::try_from(d).context("negative ORT output tensor dimension"))
+            .collect::<anyhow::Result<_>>()?;
+        let num_elems = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .context("ORT output tensor element count overflow")?;
+
+        let mut data_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        if num_elems > 0 {
+            // SAFETY: `val_ptr` is a valid non-null tensor `OrtValue*` owned by `out_guard`.
+            check_ort_status(api, unsafe {
+                (api.GetTensorMutableData)(val_ptr, &mut data_ptr)
+            })?;
+        }
+
+        match elem_type {
+            ort::sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                // SAFETY: `val_ptr` is a live FLOAT tensor with `num_elems` elements owned by
+                // `out_guard`; `copy_tensor_slice` checks nullity, alignment, and byte bounds.
+                let data =
+                    unsafe { copy_tensor_slice::<f32>(data_ptr.cast_const(), num_elems, "f32") }?;
+                results.push(OutputTensor::Float32(ndarray::ArrayD::from_shape_vec(
+                    ndarray::IxDyn(&shape),
+                    data,
+                )?));
+            }
+            ort::sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+                // SAFETY: `val_ptr` is a live INT64 tensor with `num_elems` elements owned by
+                // `out_guard`; `copy_tensor_slice` checks nullity, alignment, and byte bounds.
+                let data =
+                    unsafe { copy_tensor_slice::<i64>(data_ptr.cast_const(), num_elems, "i64") }?;
+                results.push(OutputTensor::Int64(ndarray::ArrayD::from_shape_vec(
+                    ndarray::IxDyn(&shape),
+                    data,
+                )?));
+            }
+            other => bail!("unexpected output tensor element data type: {other:?}"),
+        }
+    }
+
+    Ok(results)
+}
+
+/// Copies `num_elems` contiguous elements of type `T` from an ORT tensor buffer into an owned
+/// `Vec<T>`, returning an error (rather than panicking across C FFI) if the pointer is null,
+/// misaligned for `T`, or exceeds `isize::MAX` bytes.
+///
+/// # Safety
+///
+/// When `num_elems > 0`, `data_ptr` must point to an initialized, readable allocation of at least
+/// `num_elems * size_of::<T>()` bytes that remains valid and unmutated for the duration of this
+/// call.
+unsafe fn copy_tensor_slice<T: Copy>(
+    data_ptr: *const std::ffi::c_void,
+    num_elems: usize,
+    type_name: &'static str,
+) -> anyhow::Result<Vec<T>> {
+    if num_elems == 0 {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        !data_ptr.is_null(),
+        "ORT returned null tensor data pointer for {type_name}",
+    );
+    let byte_len = num_elems
+        .checked_mul(std::mem::size_of::<T>())
+        .with_context(|| format!("ORT {type_name} tensor byte size overflow"))?;
+    ensure!(
+        byte_len <= isize::MAX as usize,
+        "ORT {type_name} tensor byte size {byte_len} exceeds isize::MAX",
+    );
+    let typed_ptr = data_ptr.cast::<T>();
+    ensure!(
+        typed_ptr.is_aligned(),
+        "ORT returned misaligned {type_name} tensor data pointer {:p} (required alignment {})",
+        typed_ptr,
+        std::mem::align_of::<T>(),
+    );
+    // SAFETY: `typed_ptr` is non-null, aligned for `T`, `byte_len <= isize::MAX`, and the caller
+    // guarantees `num_elems` initialized elements of `T` are readable for the duration of this call.
+    Ok(unsafe { std::slice::from_raw_parts(typed_ptr, num_elems) }.to_vec())
 }
 
 fn shared_shrink_run_options() -> anyhow::Result<Option<&'static RunOptions>> {
@@ -858,7 +1201,7 @@ fn shared_shrink_run_options() -> anyhow::Result<Option<&'static RunOptions>> {
     }
 }
 
-fn build_fresh_cancellable_run_options() -> anyhow::Result<RunOptions> {
+fn build_fresh_run_options() -> anyhow::Result<RunOptions> {
     let mem_cfg = MemoryConfig::get();
     let mut run_options = RunOptions::new()?;
     if mem_cfg.arena_shrink && mem_cfg.ort_arena != OrtArenaMode::Disabled {
@@ -1444,5 +1787,291 @@ mod tests {
         );
         assert_eq!((unreg_calls, rereg_calls), (2, 2));
         assert!(!state.arena_registered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn copy_tensor_slice_validates_bounds_and_alignment() {
+        use std::{ffi::c_void, ptr};
+
+        // Zero-length slice succeeds even with null pointer.
+        let empty = unsafe { super::copy_tensor_slice::<f32>(ptr::null(), 0, "f32") }.unwrap();
+        assert!(empty.is_empty());
+
+        // Non-zero length with null pointer returns Err.
+        let err = unsafe { super::copy_tensor_slice::<f32>(ptr::null(), 1, "f32") }.unwrap_err();
+        assert!(err.to_string().contains("null"), "{err:#}");
+
+        // Misaligned pointer returns Err instead of UB/panic.
+        // Back the buffer with `u64` (8-byte alignment) so `base.add(1)` has `addr % 8 == 1`,
+        // deterministically misaligned for both `f32` (align 4) and `i64` (align 8).
+        let raw_words = [0u64; 4];
+        let misaligned = unsafe { raw_words.as_ptr().cast::<u8>().add(1) }.cast::<c_void>();
+        let err = unsafe { super::copy_tensor_slice::<f32>(misaligned, 1, "f32") }.unwrap_err();
+        assert!(err.to_string().contains("misaligned"), "{err:#}");
+
+        let err = unsafe { super::copy_tensor_slice::<i64>(misaligned, 1, "i64") }.unwrap_err();
+        assert!(err.to_string().contains("misaligned"), "{err:#}");
+
+        // Byte-size multiplication overflow returns Err.
+        let valid_f32 = [1.5f32, -2.25f32, 3.0f32];
+        let err = unsafe {
+            super::copy_tensor_slice::<f32>(valid_f32.as_ptr().cast::<c_void>(), usize::MAX, "f32")
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err:#}");
+
+        // Byte length exceeding `isize::MAX` returns Err.
+        let too_many_f32 = (isize::MAX as usize / std::mem::size_of::<f32>()) + 1;
+        let err = unsafe {
+            super::copy_tensor_slice::<f32>(
+                valid_f32.as_ptr().cast::<c_void>(),
+                too_many_f32,
+                "f32",
+            )
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("isize::MAX"), "{err:#}");
+
+        // Valid aligned slices copy exact data.
+        let copied_f32 = unsafe {
+            super::copy_tensor_slice::<f32>(
+                valid_f32.as_ptr().cast::<c_void>(),
+                valid_f32.len(),
+                "f32",
+            )
+        }
+        .unwrap();
+        assert_eq!(copied_f32, valid_f32);
+
+        let valid_i64 = [42i64, -7i64, 1_000_000i64];
+        let copied_i64 = unsafe {
+            super::copy_tensor_slice::<i64>(
+                valid_i64.as_ptr().cast::<c_void>(),
+                valid_i64.len(),
+                "i64",
+            )
+        }
+        .unwrap();
+        assert_eq!(copied_i64, valid_i64);
+    }
+
+    #[test]
+    fn concurrent_session_matches_exclusive_and_survives_parallel_runs_and_unload() {
+        use std::sync::{Arc, Barrier};
+
+        use super::{
+            DeviceSpec, InferenceRuntime as _, InferenceSessionOptions, ModelBytes,
+            OnnxruntimeRunContext, OutputTensor, PushInputTensor as _, SessionSlot,
+        };
+
+        let ort = super::blocking::Onnxruntime::from_test_util_data().unwrap();
+        let onnx_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../model/sample.vvm/predict_duration.onnx"
+        );
+        let model_bytes = ModelBytes::Onnx(fs_err::read(onnx_path).unwrap().into());
+        let opts = InferenceSessionOptions {
+            cpu_num_threads: 1,
+            device: DeviceSpec::Cpu,
+        };
+
+        let (excl_sess, _, _) = ort
+            .new_session_with_concurrency(&model_bytes, opts, false)
+            .unwrap();
+        assert!(matches!(excl_sess.slot(), SessionSlot::Exclusive(_)));
+        let excl_sess = Arc::new(excl_sess);
+
+        let (conc_sess, _, _) = ort
+            .new_session_with_concurrency(&model_bytes, opts, true)
+            .unwrap();
+        assert!(matches!(conc_sess.slot(), SessionSlot::Concurrent { .. }));
+        let conc_sess = Arc::new(conc_sess);
+
+        let build_ctx = |sess: Arc<super::TrackedSession>| {
+            let mut ctx = OnnxruntimeRunContext::from(sess);
+            let phoneme_list =
+                ndarray::Array1::from_vec(test_util::EXAMPLE_DATA.duration.phoneme_vector.clone());
+            // `sample.vvm/manifest.json` maps style_id `302` -> inner_voice_id `2`.
+            let speaker_id = ndarray::arr1(&[2i64]);
+            ctx.push_int64("phoneme_list", phoneme_list).unwrap();
+            ctx.push_int64("speaker_id", speaker_id).unwrap();
+            ctx
+        };
+
+        let extract_f32_bits = |outputs: Vec<OutputTensor>| -> Vec<u32> {
+            assert_eq!(outputs.len(), 1);
+            match &outputs[0] {
+                OutputTensor::Float32(arr) => arr.iter().map(|v| v.to_bits()).collect(),
+                OutputTensor::Int64(_) => panic!("expected Float32 output tensor"),
+            }
+        };
+
+        let expected_bits = extract_f32_bits(
+            super::blocking::Onnxruntime::run_blocking(build_ctx(Arc::clone(&excl_sess))).unwrap(),
+        );
+        assert!(!expected_bits.is_empty());
+
+        // Reject input names containing interior NUL bytes with Err instead of panicking.
+        {
+            let mut bad_ctx = OnnxruntimeRunContext::from(Arc::clone(&conc_sess));
+            bad_ctx
+                .push_int64("bad\0name", ndarray::arr1(&[0i64]))
+                .unwrap();
+            let err = super::blocking::Onnxruntime::run_blocking(bad_ctx)
+                .err()
+                .expect("expected error for input name containing interior NUL byte");
+            assert!(err.to_string().contains("interior NUL byte"), "{err:#}");
+        }
+
+        // 4 threads concurrently invoke the shared session while the owner drops its `Arc`
+        // (simulating `unload_voice_model` mid-flight).
+        const THREADS: usize = 4;
+        const ITERS_PER_THREAD: usize = 25;
+        let start_barrier = Arc::new(Barrier::new(THREADS + 1));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let worker_sess = Arc::clone(&conc_sess);
+            let barrier = Arc::clone(&start_barrier);
+            let expected = expected_bits.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..ITERS_PER_THREAD {
+                    let out = super::blocking::Onnxruntime::run_blocking(build_ctx(Arc::clone(
+                        &worker_sess,
+                    )))
+                    .unwrap();
+                    assert_eq!(extract_f32_bits(out), expected);
+                }
+            }));
+        }
+
+        start_barrier.wait();
+        // Drop the owner's handle immediately after workers enter parallel inference.
+        drop(conc_sess);
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancellable_async_drop_safety_for_exclusive_and_concurrent_sessions() {
+        use std::{sync::Arc, time::Duration};
+
+        use super::{
+            DeviceSpec, InferenceRuntime as _, InferenceSessionOptions, ModelBytes,
+            OnnxruntimeRunContext, OutputTensor, PushInputTensor as _, SessionSlot,
+        };
+
+        let ort = super::blocking::Onnxruntime::from_test_util_data().unwrap();
+        let onnx_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../model/sample.vvm/decode.onnx"
+        );
+        let model_bytes = ModelBytes::Onnx(fs_err::read(onnx_path).unwrap().into());
+        let opts = InferenceSessionOptions {
+            cpu_num_threads: 1,
+            device: DeviceSpec::Cpu,
+        };
+
+        let build_decode_ctx = |sess: Arc<super::TrackedSession>| {
+            let decode = &test_util::EXAMPLE_DATA.decode;
+            let f0_len = usize::try_from(decode.f0_length).unwrap();
+            let phoneme_size = usize::try_from(decode.phoneme_size).unwrap();
+            let f0 =
+                ndarray::Array2::from_shape_vec((f0_len, 1), decode.f0_vector.clone()).unwrap();
+            let phoneme = ndarray::Array2::from_shape_vec(
+                (f0_len, phoneme_size),
+                decode.phoneme_vector.clone(),
+            )
+            .unwrap();
+            // `sample.vvm/manifest.json` maps style_id `302` -> inner_voice_id `2`.
+            let speaker_id = ndarray::arr1(&[2i64]);
+            let mut ctx = OnnxruntimeRunContext::from(sess);
+            ctx.push_float32("f0", f0).unwrap();
+            ctx.push_float32("phoneme", phoneme).unwrap();
+            ctx.push_int64("speaker_id", speaker_id).unwrap();
+            ctx
+        };
+
+        let extract_wave_bits = |outputs: Vec<OutputTensor>| -> Vec<u32> {
+            assert_eq!(outputs.len(), 1);
+            match &outputs[0] {
+                OutputTensor::Float32(arr) => arr.iter().map(|v| v.to_bits()).collect(),
+                OutputTensor::Int64(_) => panic!("expected Float32 output tensor"),
+            }
+        };
+
+        let mut expected_bits: Option<Vec<u32>> = None;
+        for concurrent in [false, true] {
+            let (sess, _, _) = ort
+                .new_session_with_concurrency(&model_bytes, opts, concurrent)
+                .unwrap();
+            if concurrent {
+                assert!(matches!(sess.slot(), SessionSlot::Concurrent { .. }));
+            } else {
+                assert!(matches!(sess.slot(), SessionSlot::Exclusive(_)));
+            }
+            let sess = Arc::new(sess);
+
+            // Baseline cancellable run completes cleanly.
+            let baseline_bits = pollster::block_on(async {
+                let out = super::blocking::Onnxruntime::run_async(
+                    build_decode_ctx(Arc::clone(&sess)),
+                    true,
+                )
+                .await
+                .unwrap();
+                extract_wave_bits(out)
+            });
+            assert!(!baseline_bits.is_empty());
+            if let Some(ref prev) = expected_bits {
+                assert_eq!(&baseline_bits, prev);
+            } else {
+                expected_bits = Some(baseline_bits.clone());
+            }
+
+            // Repeatedly poll a cancellable future once to spawn the blocking ORT run, then drop
+            // it mid-flight to exercise `TerminateOnDrop` + `Arc<RunOptions>` lifetime safety.
+            for _ in 0..3 {
+                pollster::block_on(async {
+                    let mut fut = Box::pin(super::blocking::Onnxruntime::run_async(
+                        build_decode_ctx(Arc::clone(&sess)),
+                        true,
+                    ));
+                    let polled = futures_lite::future::poll_once(&mut fut).await;
+                    assert!(
+                        polled.is_none(),
+                        "decode inference unexpectedly finished in a single poll",
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                    drop(fut);
+                });
+            }
+
+            // Subsequent cancellable run on the same session remains bit-exact.
+            let after_cancel_bits = pollster::block_on(async {
+                let out = super::blocking::Onnxruntime::run_async(
+                    build_decode_ctx(Arc::clone(&sess)),
+                    true,
+                )
+                .await
+                .unwrap();
+                extract_wave_bits(out)
+            });
+            assert_eq!(after_cancel_bits, baseline_bits);
+
+            // Drop the owner's `Arc<TrackedSession>` immediately after dropping an in-flight
+            // cancellable future (simulating `unload_voice_model` racing with cancellation).
+            pollster::block_on(async {
+                let mut fut = Box::pin(super::blocking::Onnxruntime::run_async(
+                    build_decode_ctx(Arc::clone(&sess)),
+                    true,
+                ));
+                let _ = futures_lite::future::poll_once(&mut fut).await;
+                drop(fut);
+                drop(sess);
+            });
+        }
     }
 }

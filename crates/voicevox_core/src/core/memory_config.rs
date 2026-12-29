@@ -51,6 +51,7 @@ pub(crate) struct MemoryConfig {
     pub(crate) ort_flush_to_zero: bool,
     pub(crate) ort_opt_level: OrtOptLevel,
     pub(crate) jtalk_madv_random: bool,
+    pub(crate) concurrent_sessions: bool,
 }
 
 impl Default for MemoryConfig {
@@ -70,6 +71,7 @@ impl Default for MemoryConfig {
             ort_flush_to_zero: true,
             ort_opt_level: OrtOptLevel::Level1,
             jtalk_madv_random: true,
+            concurrent_sessions: false,
         }
     }
 }
@@ -171,6 +173,10 @@ impl MemoryConfig {
                 .as_deref()
                 .and_then(parse_bool)
                 .unwrap_or(defaults.jtalk_madv_random),
+            concurrent_sessions: lookup("VV_CORE_CONCURRENT_SESSIONS")
+                .as_deref()
+                .and_then(parse_bool)
+                .unwrap_or(defaults.concurrent_sessions),
         }
     }
 }
@@ -228,6 +234,7 @@ mod tests {
         assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level1);
         assert!(cfg.jtalk_madv_random);
         assert!(cfg.should_advise_jtalk_random());
+        assert!(!cfg.concurrent_sessions);
     }
 
     #[test]
@@ -247,6 +254,7 @@ mod tests {
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "0"),
             ("VV_CORE_ORT_OPT_LEVEL", "2"),
             ("VV_CORE_JTALK_MADV_RANDOM", "false"),
+            ("VV_CORE_CONCURRENT_SESSIONS", "true"),
         ]);
         let cfg = MemoryConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.ort_arena, OrtArenaMode::Shared);
@@ -267,6 +275,7 @@ mod tests {
         assert_eq!(cfg.effective_ort_opt_level(), OrtOptLevel::Level2);
         assert!(!cfg.jtalk_madv_random);
         assert!(!cfg.should_advise_jtalk_random());
+        assert!(cfg.concurrent_sessions);
 
         let zero_chunk = HashMap::from([
             ("VV_CORE_ORT_ARENA", "default"),
@@ -307,6 +316,7 @@ mod tests {
             ("VV_CORE_ORT_FLUSH_TO_ZERO", "dunno"),
             ("VV_CORE_ORT_OPT_LEVEL", "99"),
             ("VV_CORE_JTALK_MADV_RANDOM", "dunno"),
+            ("VV_CORE_CONCURRENT_SESSIONS", "dunno"),
         ]);
         let fallback = MemoryConfig::from_lookup(|k| invalid.get(k).map(|v| (*v).to_owned()));
         assert_eq!(fallback, MemoryConfig::default());
